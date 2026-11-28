@@ -1,0 +1,102 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build & Package Windows x64 Portable
+    runs-on: windows-latest
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag format: $tag"
+          }
+          $ver = $tag.TrimStart('v')
+          echo "tag_name=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Pre-release quality gate (fmt, clippy, test)
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --all-features -- -D warnings
+          cargo test --all-features --locked
+
+      - name: Build Windows x64 Portable ZIP & SHA256SUMS
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version "${{ steps.meta.outputs.version }}" -OutDir ".\release-out"
+
+      - name: Upload release artifacts for publish job
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-release
+          path: |
+            release-out/Agent-Awake-v*-windows-x64-portable.zip
+            release-out/SHA256SUMS.txt
+          retention-days: 7
+
+  create-draft-release:
+    name: Create Draft GitHub Release
+    needs: build-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-x64-release
+          path: release-out
+
+      - name: Refuse to overwrite existing release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.build-windows.outputs.tag_name }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $TAG already exists. Refusing to overwrite without manual intervention."
+            exit 1
+          fi
+
+      - name: Create Draft GitHub Release with auto-generated notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.build-windows.outputs.tag_name }}"
+          gh release create "$TAG" \
+            release-out/Agent-Awake-v*-windows-x64-portable.zip \
+            release-out/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --title "Agent Awake $TAG" \
+            --draft \
+            --generate-notes

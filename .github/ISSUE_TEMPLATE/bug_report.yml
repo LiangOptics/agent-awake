@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a bug in Agent Awake (not affiliated with OpenAI or Google)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug in **Agent Awake**!
+        Please note that Agent Awake is an independent open-source project and is **not** an official product of OpenAI or Google.
+        **Important:** Never paste API keys, OAuth tokens, SSH private keys, or personal paths/usernames in public issues.
+  - type: input
+    id: version
+    attributes:
+      label: Agent Awake Version
+      description: Output of `agent-awake --version`
+      placeholder: "agent-awake 0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows Version & Sleep State
+      description: e.g. Windows 11 24H2 x64 (S3 / S0 Modern Standby from `powercfg /a`)
+      placeholder: "Windows 11 24H2 x64, S3 Standby"
+    validations:
+      required: true
+  - type: checkboxes
+    id: agents
+    attributes:
+      label: Affected AI Agent Client(s)
+      options:
+        - label: OpenAI Codex Desktop
+        - label: OpenAI Codex CLI
+        - label: Google Antigravity Desktop
+        - label: Google Antigravity CLI (agy)
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Start Agent Awake...
+        2. Run a task in Codex / Antigravity...
+        3. Observe status / powercfg /requests...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Diagnostic Output (Optional)
+      description: Redacted output from `agent-awake status` or `agent-awake diag` (remove usernames/paths/tokens before posting).
+      render: text

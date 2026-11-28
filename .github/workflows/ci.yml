@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-build-and-test:
+    name: Windows x64 (fmt, clippy, test, release)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Verify feature-flag matrix
+        run: |
+          cargo check --no-default-features --features modern-ui
+          cargo check --no-default-features --features legacy-ui
+
+      - name: Run unit and 30-scenario integration tests
+        run: cargo test --all-features --locked
+
+      - name: Build Release binaries
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$PWD=/agent-awake"
+          cargo build --release --locked
+
+      - name: Verify compiled Release binaries start and report version
+        shell: pwsh
+        run: |
+          .\target\release\agent-awake.exe --version
+          .\target\release\agent-awake-app.exe --version
+
+      - name: Basic repository secret & personal-path hygiene check
+        shell: pwsh
+        run: |
+          $patterns = @(
+            'ghp_[A-Za-z0-9]{36}',
+            'github_pat_[A-Za-z0-9_]{20,}',
+            'sk-[A-Za-z0-9_-]{20,}',
+            'AIza[0-9A-Za-z_-]{35}',
+            '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----'
+          )
+          $files = git ls-files | Where-Object { $_ -notmatch '\.(png|jpg|ico|rgba|zip|exe)$' }
+          foreach ($p in $patterns) {
+            $hits = Select-String -Path $files -Pattern $p -ErrorAction SilentlyContinue
+            if ($hits) {
+              Write-Error "Potential secret detected matching pattern: $p"
+              exit 1
+            }
+          }
+          Write-Host "Hygiene scan passed (0 matches)."

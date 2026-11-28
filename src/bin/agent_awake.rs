@@ -1,0 +1,422 @@
+//! `agent-awake.exe` 轻量 CLI / Hook 入口 / MCP 服务器 / 计划任务触发器 / 诊断工具。
+
+use agent_awake::antigravity_monitor;
+use agent_awake::codex_monitor;
+use agent_awake::hooks::{self, HookClient, HookInstallState};
+use agent_awake::ipc::{default_pipe_path, ControlClient};
+use agent_awake::mcp::McpServer;
+use agent_awake::models::*;
+use agent_awake::scheduler::{WakeScheduler, WindowsTaskScheduler};
+use agent_awake::system;
+use std::path::PathBuf;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        print_help();
+        return;
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("agent-awake {VERSION}");
+        return;
+    }
+
+    let pipe = flag_value(&args, "--pipe").unwrap_or_else(default_pipe_path);
+    let json_mode = args.iter().any(|a| a == "--json");
+
+    match args[0].as_str() {
+        "hook" => {
+            let agent_name = flag_value(&args, "--agent").unwrap_or_else(|| "codex".to_string());
+            if let Some(client) = HookClient::parse(&agent_name) {
+                hooks::handle_hook_stdin(client, Some(&pipe));
+            }
+        }
+        "mcp" => {
+            McpServer { pipe_path: pipe }.run();
+        }
+        "hooks" => cmd_hooks(&args[1..]),
+        "status" => cmd_status(&pipe, json_mode),
+        "pause" => cmd_pause(&args[1..], &pipe),
+        "hold" => cmd_hold(&args[1..], &pipe),
+        "resume" => cmd_resume(&args[1..], &pipe, json_mode),
+        "resume-tick" => cmd_resume_tick(&args[1..], &pipe),
+        "autostart" => cmd_autostart(&args[1..]),
+        "scheduler" => cmd_scheduler(&args[1..]),
+        "diag" => cmd_diag(),
+        "shutdown" => {
+            let _ =
+                ControlClient::new(&pipe).send(&ControlRequest::simple(ControlAction::Shutdown));
+            println!("已发送停止指令。");
+        }
+        other => {
+            eprintln!("未知子命令: {other}");
+            print_help();
+            std::process::exit(2);
+        }
+    }
+}
+
+fn flag_value(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn current_cli_path() -> String {
+    let p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-awake.exe"));
+    let clean = std::fs::canonicalize(&p).unwrap_or(p);
+    strip_verbatim_prefix(&clean.to_string_lossy())
+}
+
+fn companion_app_exe() -> PathBuf {
+    let cli = PathBuf::from(current_cli_path());
+    cli.with_file_name("agent-awake-app.exe")
+}
+
+fn cmd_hooks(args: &[String]) {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let target = flag_value(args, "--agent").unwrap_or_else(|| "all".to_string());
+    let override_path = flag_value(args, "--settings").map(PathBuf::from);
+    let cli = current_cli_path();
+
+    let clients: Vec<HookClient> = match target.as_str() {
+        "codex" => vec![HookClient::Codex],
+        "antigravity" | "agy" => vec![HookClient::Antigravity],
+        "all" => vec![HookClient::Codex, HookClient::Antigravity],
+        _ => {
+            eprintln!("无效的 --agent 参数: {target}（可选：codex | antigravity | all）");
+            std::process::exit(2);
+        }
+    };
+
+    for client in clients {
+        let p = override_path.as_deref();
+        match sub {
+            "status" => {
+                let st = hooks::status(&cli, client, p);
+                let label = match st {
+                    HookInstallState::Installed => "已安装且正常".to_string(),
+                    HookInstallState::NeedsRepair(r) => format!("需要修复 ({r})"),
+                    HookInstallState::NotInstalled => "未安装".to_string(),
+                };
+                println!(
+                    "[{}] Hooks 状态：{}（配置文件：{}）",
+                    client.display_name(),
+                    label,
+                    p.map(PathBuf::from)
+                        .unwrap_or_else(|| client.default_hooks_path())
+                        .display()
+                );
+            }
+            "install" | "repair" => match hooks::install(&cli, client, p) {
+                Ok(written) => {
+                    println!(
+                        "[{}] Hooks 已安全安装/合并至 {}",
+                        client.display_name(),
+                        written.display()
+                    );
+                    if client == HookClient::Codex {
+                        println!("提示：Codex 遵循官方 Hook 信任机制。请在终端启动 Codex CLI（例如 codex.exe）后再输入 /hooks 审核并信任 Agent Awake 的条目（请勿在 Codex Desktop 聊天框直接输入 /hooks）。");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[{}] 安装失败: {err}", client.display_name());
+                    std::process::exit(1);
+                }
+            },
+            "uninstall" => match hooks::uninstall(client, p) {
+                Ok(written) => {
+                    println!(
+                        "[{}] 已卸载 Agent Awake Hooks（已保留用户原有配置）：{}",
+                        client.display_name(),
+                        written.display()
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[{}] 卸载失败: {err}", client.display_name());
+                    std::process::exit(1);
+                }
+            },
+            _ => {
+                eprintln!(
+                    "未知 hooks 子命令: {sub}（可选：status | install | repair | uninstall）"
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+}
+
+fn cmd_status(pipe: &str, json_mode: bool) {
+    match ControlClient::new(pipe).send(&ControlRequest::simple(ControlAction::Status)) {
+        Ok(reply) if reply.ok => {
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&reply).unwrap_or_default()
+                );
+            } else if let Some(snap) = reply.status {
+                #[cfg(windows)]
+                print!(
+                    "{}",
+                    agent_awake::win_ui::format_status_text(&snap).replace("\r\n", "\n")
+                );
+                #[cfg(not(windows))]
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&snap).unwrap_or_default()
+                );
+            }
+        }
+        Ok(reply) => {
+            eprintln!("查询失败: {}", reply.error.unwrap_or_default());
+            std::process::exit(1);
+        }
+        Err(err) => {
+            eprintln!("无法连接守护进程: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_pause(args: &[String], pipe: &str) {
+    let flag = match args.first().map(String::as_str) {
+        Some("on" | "true" | "1") => true,
+        Some("off" | "false" | "0") => false,
+        _ => {
+            eprintln!("用法: agent-awake pause on|off");
+            std::process::exit(2);
+        }
+    };
+    let req = ControlRequest {
+        flag: Some(flag),
+        ..ControlRequest::simple(ControlAction::SetPauseGuard)
+    };
+    send_and_print(pipe, &req);
+}
+
+fn cmd_hold(args: &[String], pipe: &str) {
+    let first = args.first().map(String::as_str).unwrap_or("60");
+    let seconds = if first == "off" || first == "cancel" {
+        None
+    } else if first == "forever" {
+        Some(0.0)
+    } else if let Ok(mins) = first.parse::<f64>() {
+        Some((mins * 60.0).max(60.0))
+    } else {
+        eprintln!("用法: agent-awake hold <分钟数|forever|off>");
+        std::process::exit(2);
+    };
+    let req = ControlRequest {
+        seconds,
+        ..ControlRequest::simple(ControlAction::SetManualHold)
+    };
+    send_and_print(pipe, &req);
+}
+
+fn cmd_resume(args: &[String], pipe: &str, json_mode: bool) {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => cmd_status(pipe, json_mode),
+        "cancel" => {
+            send_and_print(
+                pipe,
+                &ControlRequest::simple(ControlAction::CancelPendingResumes),
+            );
+        }
+        "retry" => {
+            let req = ControlRequest {
+                id: flag_value(args, "--id"),
+                ..ControlRequest::simple(ControlAction::RetryResumeNow)
+            };
+            send_and_print(pipe, &req);
+        }
+        "enable" | "disable" => {
+            let req = ControlRequest {
+                flag: Some(sub == "enable"),
+                ..ControlRequest::simple(ControlAction::SetAutoResume)
+            };
+            send_and_print(pipe, &req);
+        }
+        "mode" => {
+            let mode = match args.get(1).map(String::as_str) {
+                Some("energy" | "a" | "A") => QuotaWaitMode::EnergySaving,
+                Some("reliable" | "b" | "B") => QuotaWaitMode::ReliableResume,
+                _ => {
+                    eprintln!("用法: agent-awake resume mode energy|reliable");
+                    std::process::exit(2);
+                }
+            };
+            let req = ControlRequest {
+                quota_wait_mode: Some(mode),
+                ..ControlRequest::simple(ControlAction::SetQuotaWaitMode)
+            };
+            send_and_print(pipe, &req);
+        }
+        _ => {
+            eprintln!(
+                "用法: agent-awake resume list|cancel|retry|enable|disable|mode energy|reliable"
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+fn cmd_resume_tick(args: &[String], pipe: &str) {
+    let id = flag_value(args, "--id");
+    let req = ControlRequest {
+        id,
+        ..ControlRequest::simple(ControlAction::TriggerResumeTick)
+    };
+    // 如果唤醒时守护进程尚未运行，尝试后台拉起后再发送触发信号
+    let client = ControlClient::new(pipe);
+    if let Err(AppError::Unreachable(_)) = client.send(&req) {
+        let app = companion_app_exe();
+        if app.is_file() {
+            let mut cmd = std::process::Command::new(&app);
+            cmd.arg("--background");
+            system::detach_command(&mut cmd);
+            let _ = cmd.spawn();
+            for _ in 0..30 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if client.send(&req).is_ok() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn cmd_autostart(args: &[String]) {
+    #[cfg(windows)]
+    {
+        use agent_awake::win_ui::autostart;
+        let sub = args.first().map(String::as_str).unwrap_or("status");
+        match sub {
+            "status" => {
+                println!(
+                    "开机自启动状态：{}",
+                    if autostart::is_enabled() {
+                        "已启用"
+                    } else {
+                        "未启用"
+                    }
+                );
+            }
+            "enable" => {
+                let app = companion_app_exe();
+                if let Err(e) = autostart::set_enabled(true, &app) {
+                    eprintln!("启用开机自启动失败: {e}");
+                    std::process::exit(1);
+                }
+                println!("已启用开机自启动: {}", app.display());
+            }
+            "disable" => {
+                let app = companion_app_exe();
+                if let Err(e) = autostart::set_enabled(false, &app) {
+                    eprintln!("关闭开机自启动失败: {e}");
+                    std::process::exit(1);
+                }
+                println!("已关闭开机自启动。");
+            }
+            _ => {
+                eprintln!("用法: agent-awake autostart status|enable|disable");
+                std::process::exit(2);
+            }
+        }
+    }
+}
+
+fn cmd_scheduler(args: &[String]) {
+    let sched = WindowsTaskScheduler;
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => match sched.list_owned_tasks() {
+            Ok(list) if list.is_empty() => {
+                println!("当前没有由 Agent Awake 创建的定时唤醒计划任务。")
+            }
+            Ok(list) => {
+                for t in list {
+                    println!(" - {t}");
+                }
+            }
+            Err(e) => {
+                eprintln!("查询计划任务失败: {e}");
+                std::process::exit(1);
+            }
+        },
+        "clear" => match sched.delete_all_owned_tasks() {
+            Ok(n) => println!("已清理 {n} 个 Agent Awake 定时唤醒计划任务。"),
+            Err(e) => {
+                eprintln!("清理计划任务失败: {e}");
+                std::process::exit(1);
+            }
+        },
+        _ => {
+            eprintln!("用法: agent-awake scheduler list|clear");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn cmd_diag() {
+    println!("Agent Awake v{VERSION} 环境诊断报告");
+    println!("==============================================");
+    println!(
+        "Codex CLI 探测：{:?}",
+        codex_monitor::discover_codex_binary(None)
+    );
+    println!(
+        "Antigravity CLI (agy) 探测：{:?}",
+        antigravity_monitor::discover_agy_binary(None)
+    );
+    let cli = current_cli_path();
+    println!(
+        "Codex Hooks 状态：{:?}",
+        hooks::status(&cli, HookClient::Codex, None)
+    );
+    println!(
+        "Antigravity Hooks 状态：{:?}",
+        hooks::status(&cli, HookClient::Antigravity, None)
+    );
+    println!("\n{}", system::run_power_diagnostics());
+}
+
+fn send_and_print(pipe: &str, req: &ControlRequest) {
+    match ControlClient::new(pipe).send(req) {
+        Ok(reply) if reply.ok => {
+            println!(
+                "{}",
+                reply.message.unwrap_or_else(|| "操作成功。".to_string())
+            );
+        }
+        Ok(reply) => {
+            eprintln!("操作失败: {}", reply.error.unwrap_or_default());
+            std::process::exit(1);
+        }
+        Err(err) => {
+            eprintln!("无法连接守护进程: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn print_help() {
+    println!(
+        "Agent Awake v{VERSION} — AI Agent 智能防睡眠与额度恢复自动续跑工具
+
+用法：
+  agent-awake status [--json] [--pipe PATH]
+  agent-awake hooks status|install|repair|uninstall [--agent codex|antigravity|all] [--settings PATH]
+  agent-awake hook --agent codex|antigravity [--pipe PATH]
+  agent-awake mcp [--pipe PATH]
+  agent-awake pause on|off [--pipe PATH]
+  agent-awake hold <分钟数|forever|off> [--pipe PATH]
+  agent-awake resume list|cancel|retry|enable|disable|mode energy|reliable [--pipe PATH]
+  agent-awake resume-tick [--id ID] [--pipe PATH]
+  agent-awake autostart status|enable|disable
+  agent-awake scheduler list|clear
+  agent-awake diag
+  agent-awake shutdown [--pipe PATH]"
+    );
+}

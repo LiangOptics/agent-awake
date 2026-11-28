@@ -1,0 +1,56 @@
+[package]
+name = "agent-awake"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "AI Agent 智能防睡眠及额度恢复自动续跑工具（整合 Barista 与 Agent Power Guard，面向 OpenAI Codex 与 Google Antigravity）"
+
+[lib]
+name = "agent_awake"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agent-awake"
+path = "src/bin/agent_awake.rs"
+
+[[bin]]
+name = "agent-awake-app"
+path = "src/bin/agent_awake_app.rs"
+
+[features]
+default = ["modern-ui", "legacy-ui"]
+modern-ui = []
+legacy-ui = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "6"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"

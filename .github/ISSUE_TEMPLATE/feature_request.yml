@@ -1,0 +1,23 @@
+name: Feature Request
+description: Suggest an improvement within Agent Awake's focused scope
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Agent Awake focuses strictly on **accurate AI agent anti-sleep** and **safe quota-recovery auto-resume** with minimal resource footprint.
+        It is an independent open-source tool and is **not** affiliated with OpenAI or Google.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What limitation or workflow issue are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the expected behavior while keeping resource usage and security boundaries intact.
+    validations:
+      required: true

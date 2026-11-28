@@ -1,0 +1,13 @@
+{
+  "auto_resume_enabled": true,
+  "quota_wait_mode": "energy_saving",
+  "finish_grace_seconds": 30,
+  "approval_timeout_seconds": 1800,
+  "fallback_retry_minutes": 15,
+  "max_resume_retries": 5,
+  "resume_buffer_seconds": 20,
+  "monitor_poll_interval_ms": 2000,
+  "notifications_enabled": true,
+  "log_max_bytes": 2097152,
+  "log_keep_files": 3
+}

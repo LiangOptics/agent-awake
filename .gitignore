@@ -1,0 +1,43 @@
+# Rust build outputs (keep Cargo.lock for reproducible binary builds)
+/target/
+/dist/
+**/*.rs.bk
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.res.o
+
+# Local runtime state, logs, backups, and user data
+config.json
+pending_resumes.json
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+*.agent-awake-backup
+backups/
+release-preparation/
+
+# Secrets and local environment overrides
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+known_hosts
+
+# IDE & OS clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.tmp
