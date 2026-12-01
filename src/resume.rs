@@ -1,28 +1,49 @@
-//! 额度恢复后的自动续跑引擎（持久化队列、防重入安全核查、指数退避与官方恢复接口调用）。
+//! 原生 Windows UI Automation (UIA) 桌面自动续跑引擎。
 //!
-//! 安全性原则：
-//! - 只恢复确实因额度耗尽中断的任务；用户主动取消、正常完成的任务绝不恢复。
-//! - 恢复前检查项目目录存在性、去重锁以及原客户端是否已自行继续执行。
-//! - 严格保留原有权限与沙箱边界：绝不传递 `--dangerously-bypass-approvals-and-sandbox`、
-//!   `--dangerously-skip-permissions` 或 `--dangerously-bypass-hook-trust`。
-//! - Antigravity Desktop 若无官方无头续跑接口，如实标记为 `ManualOnly`，仅保留记录并发系统通知，
-//!   绝不使用键鼠/坐标点击模拟冒充自动续跑。
+//! 核心状态机：
+//! `WAITING_FOR_RESET -> SYSTEM_RESUME -> WAITING_FOR_DISPLAY -> CHECK_SESSION_UNLOCKED
+//!   -> FIND_TARGET_WINDOW -> VERIFY_TARGET_SESSION -> INSPECT_UI_STATE
+//!   -> FIND_CONTINUE_BUTTON -> INVOKE_CONTINUE -> VERIFY_GENERATION -> RUNNING -> COMPLETED`
+//!
+//! 异常与保护状态：
+//! `WAITING_FOR_UNLOCK`, `TARGET_NOT_FOUND`, `TARGET_UNVERIFIED`, `UIA_UNSUPPORTED`,
+//! `UIA_TIMEOUT`, `RESUME_FAILED`, `MANUAL_INTERVENTION`, `RETRY_WAIT`, `CANCELLED`
+//!
+//! 严格安全限制（v0.2.1）：
+//! - 彻底移除 `codex exec resume`、`codex exec fork` 与 CLI 无人值守模式；
+//! - 绝不强杀 Codex Desktop / Antigravity，绝不删除 writer lock，绝不修改内部数据库；
+//! - 绝不绕过 Windows 锁屏或输入密码；锁屏时进入 `WAITING_FOR_UNLOCK`；
+//! - 绝不向未通过多重核验或存在多候选歧义的会话发送任何内容；
+//! - 绝不因 UIA 不可用而回退到 CLI 或使用屏幕坐标盲点；
+//! - 绝不把点击按钮或发送 Enter 当作成功，必须在 5–30 秒内通过 UIA 核实进入生成态；
+//! - 绝不因响应慢而重复点击或重复发送“继续”。
 
-use crate::antigravity_monitor;
-use crate::codex_monitor;
 use crate::config::{log_error, log_info, log_warn, pending_resumes_path, AppConfig};
 use crate::models::*;
 use crate::registry::{QuotaInterruptionEvent, TaskRegistry};
-use crate::scheduler::WakeScheduler;
-use crate::system;
-use std::collections::HashSet;
+use crate::scheduler::{WakeScheduler, WindowsTaskScheduler};
+use crate::system::NamedMutexGuard;
+use crate::uia::{
+    adapter_for, execute_uia_resume_action, verify_generation_started, write_uia_audit_report,
+    SessionLockState, TargetMatchOutcome, TargetSessionSpec, UiSessionInspection, UiaActionResult,
+    UiaBackend, WindowsUiaBackend,
+};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-/// 官方续跑提示词（先核查现状与已完成进度，避免重复执行副作用命令）。
-pub const DEFAULT_RESUME_PROMPT: &str = "继续此前因额度限制而中断的任务。首先核查项目当前状态、已有文件修改及任务进度，确认哪些操作已经完成，仅从尚未完成的位置安全继续，不要重复执行已经完成的文件删除、部署或数据库变更操作。";
+/// 临时网络错误有限退避序列（秒）：1 分钟 -> 3 分钟 -> 5 分钟，最多 3 次。
+pub const NETWORK_BACKOFF_SECS: [u64; 3] = [60, 180, 300];
+
+/// 跨进程调度器命名互斥锁名称（防止多个 Windows 计划任务或并发触发同时执行）。
+pub const SCHEDULER_MUTEX_NAME: &str = r"Local\AgentAwake_ResumeScheduler_Mutex";
+
+/// 判断目标唤醒时间是否超出自动唤醒安全跨度（默认 > 24 小时，疑似周限额时间，告警并不自动注册数天后的计划任务）。
+pub fn exceeds_auto_wake_horizon(target_ts: f64, now_ts: f64, config: &AppConfig) -> bool {
+    config.max_auto_wake_horizon_secs > 0
+        && target_ts > now_ts + config.max_auto_wake_horizon_secs as f64
+}
 
 /// 供托盘弹出的高价值通知事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,935 +53,1224 @@ pub struct ResumeNotification {
     pub is_error: bool,
 }
 
-/// 额度恢复核查结果。
+/// 额度恢复核查结果（仅用于只读额度状态与网络错误分类）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum QuotaCheckOutcome {
     Ready,
     StillExhausted {
         next_reset_at: Option<f64>,
+        window_kind: QuotaWindowKind,
+        reason: String,
+    },
+    /// 401 / 403 / 无明确重置时间的 429：立即熔断，禁止盲目重试。
+    CircuitBreak {
+        error_class: ResumeErrorClass,
+        reason: String,
+    },
+    /// 临时网络错误：执行 1 / 3 / 5 分钟有限退避（最多 3 次）。
+    TransientNetwork {
         reason: String,
     },
     Unknown,
 }
 
-/// 续跑执行器抽象（便于在单元测试与无副作用集成测试中注入 FakeResumeExecutor）。
-pub trait ResumeExecutor: Send + Sync {
-    /// 检查原客户端是否已经自行恢复了该会话。
-    fn client_already_resumed(&self, record: &PendingResume) -> bool;
-
-    /// 按需核查额度是否已恢复。
-    fn check_quota(&self, record: &PendingResume, config: &AppConfig) -> QuotaCheckOutcome;
-
-    /// 调用受支持的官方非交互式会话恢复接口启动原会话。
-    fn launch_resume(&self, record: &PendingResume, config: &AppConfig) -> AppResult<Option<i32>>;
+/// 可注入的只读额度核查提供器（隔离测试时使用 Mock，真实运行时可选调用只读额度检查）。
+pub trait QuotaChecker: Send + Sync {
+    fn check_quota(
+        &self,
+        rec: &PendingResume,
+        config: &AppConfig,
+        now_ts: f64,
+    ) -> QuotaCheckOutcome;
 }
 
-/// 真实本机续跑执行器（Codex CLI `codex exec resume` + Antigravity CLI `agy --conversation --print`）。
-pub struct RealResumeExecutor {
-    pub codex_home: PathBuf,
-    pub gemini_dir: PathBuf,
-}
+/// 真实只读额度核查器（按官方重置时间校验是否已到恢复窗口，不调用任何 CLI 续跑或修改内部状态）。
+#[derive(Default)]
+pub struct LiveQuotaChecker;
 
-impl Default for RealResumeExecutor {
-    fn default() -> Self {
-        Self {
-            codex_home: codex_monitor::CodexRolloutMonitor::default_home(),
-            gemini_dir: antigravity_monitor::AntigravityMonitor::default_gemini_dir(),
+impl QuotaChecker for LiveQuotaChecker {
+    fn check_quota(
+        &self,
+        rec: &PendingResume,
+        _config: &AppConfig,
+        now_ts: f64,
+    ) -> QuotaCheckOutcome {
+        if let Some(reset_at) = rec.quota_reset_at {
+            if now_ts < reset_at {
+                return QuotaCheckOutcome::StillExhausted {
+                    next_reset_at: Some(reset_at),
+                    window_kind: rec.quota_window_kind,
+                    reason: format!("官方额度窗口预计于 {} 重置", format_local_time(reset_at)),
+                };
+            }
         }
+        QuotaCheckOutcome::Ready
     }
 }
 
-impl ResumeExecutor for RealResumeExecutor {
-    fn client_already_resumed(&self, record: &PendingResume) -> bool {
-        match record.client {
-            ResumeClientKind::Codex => {
-                if let Some(meta) =
-                    codex_monitor::read_thread_meta(&self.codex_home, &record.session_id)
-                {
-                    // 若 state_5.sqlite 中线程更新时间明显晚于中断时间，说明原客户端已继续执行
-                    if (meta.updated_at as f64) > record.interrupted_at + 15.0 {
-                        return true;
-                    }
-                }
-                false
-            }
-            ResumeClientKind::AntigravityCli | ResumeClientKind::AntigravityDesktop => {
-                antigravity_monitor::is_conversation_currently_running(
-                    &self.gemini_dir,
-                    &record.session_id,
-                )
-            }
-        }
-    }
+/// 测试用恒定就绪额度核查器。
+#[derive(Default)]
+pub struct AlwaysReadyQuotaChecker;
 
-    fn check_quota(&self, record: &PendingResume, config: &AppConfig) -> QuotaCheckOutcome {
-        if record.client == ResumeClientKind::Codex && config.allow_codex_account_quota_check {
-            match codex_monitor::query_codex_quota_readonly(&self.codex_home) {
-                Ok(probe) => {
-                    if probe.is_available() {
-                        return QuotaCheckOutcome::Ready;
-                    }
-                    let next = probe.next_reset_at(now());
-                    return QuotaCheckOutcome::StillExhausted {
-                        next_reset_at: next,
-                        reason: "ChatGPT/Codex 额度窗口尚未重置".to_string(),
-                    };
-                }
-                Err(err) => {
-                    log_warn("resume", &format!("只读额度接口检查跳过: {err}"));
-                    return QuotaCheckOutcome::Unknown;
-                }
-            }
-        }
-        QuotaCheckOutcome::Unknown
-    }
-
-    fn launch_resume(&self, record: &PendingResume, config: &AppConfig) -> AppResult<Option<i32>> {
-        if !record.can_auto_resume || !record.client.supports_headless_resume() {
-            return Err(AppError::msg(
-                "当前客户端不支持受支持的无头自动续跑，请手动在界面中继续。",
-            ));
-        }
-        let cwd = Path::new(&record.cwd);
-        if record.cwd.trim().is_empty() || !cwd.is_dir() {
-            return Err(AppError::msg(format!(
-                "原项目工作目录不存在或不可访问: {}",
-                record.cwd
-            )));
-        }
-
-        match record.client {
-            ResumeClientKind::Codex => {
-                let bin = codex_monitor::discover_codex_binary(config.codex_cli_path.as_deref())
-                    .ok_or_else(|| AppError::msg("未找到可用的 codex.exe 可执行文件"))?;
-                let mut cmd = std::process::Command::new(&bin);
-                // 官方非交互式原会话续跑：
-                // - 选项置于位置参数之前；
-                // - 附加 --skip-git-repo-check 以兼容科研/运维非 Git 项目目录（仅跳过 .git 检查，不放宽沙箱/审批）；
-                // - 严禁添加 --dangerously-bypass-approvals-and-sandbox / --dangerously-bypass-hook-trust / --trust！
-                cmd.args(["exec", "resume", "--skip-git-repo-check"]);
-                if let Some(model) = record.model.as_deref().filter(|m| !m.is_empty()) {
-                    cmd.args(["-m", model]);
-                }
-                cmd.args([&record.session_id, DEFAULT_RESUME_PROMPT]);
-                cmd.current_dir(cwd);
-                spawn_and_verify_resume(cmd, &record.id, "codex exec resume")
-            }
-            ResumeClientKind::AntigravityCli => {
-                let bin = antigravity_monitor::discover_agy_binary(config.agy_cli_path.as_deref())
-                    .ok_or_else(|| AppError::msg("未找到可用的 agy.exe 可执行文件"))?;
-                let mut cmd = std::process::Command::new(&bin);
-                // 官方 agy CLI 非交互式原会话续跑：绝不使用 --dangerously-skip-permissions！
-                cmd.args([
-                    "--conversation",
-                    &record.session_id,
-                    "--print",
-                    DEFAULT_RESUME_PROMPT,
-                ]);
-                cmd.current_dir(cwd);
-                spawn_and_verify_resume(cmd, &record.id, "agy --conversation")
-            }
-            ResumeClientKind::AntigravityDesktop => Err(AppError::msg(
-                "Antigravity Desktop 当前未提供官方无头会话继续接口，已保留记录供手动继续。",
-            )),
-        }
+impl QuotaChecker for AlwaysReadyQuotaChecker {
+    fn check_quota(
+        &self,
+        _rec: &PendingResume,
+        _config: &AppConfig,
+        _now_ts: f64,
+    ) -> QuotaCheckOutcome {
+        QuotaCheckOutcome::Ready
     }
 }
 
-/// 待恢复任务管理器。
+/// 错误文本分类（保留严格 401/403/429 熔断与临时网络有限退避分类）。
+pub fn classify_resume_error(text: &str) -> ResumeErrorClass {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("401") || lower.contains("unauthorized") || lower.contains("invalid_api_key")
+    {
+        return ResumeErrorClass::AuthUnauthorized;
+    }
+    if lower.contains("403") || lower.contains("forbidden") || lower.contains("account suspended") {
+        return ResumeErrorClass::AuthForbidden;
+    }
+    if lower.contains("approval") || lower.contains("permission") || lower.contains("人工审批")
+    {
+        return ResumeErrorClass::ApprovalRequired;
+    }
+    if lower.contains("usage_limit_exceeded")
+        || lower.contains("usage limit")
+        || lower.contains("quota exceeded")
+        || lower.contains("resource_exhausted")
+        || lower.contains("额度耗尽")
+    {
+        return ResumeErrorClass::QuotaExhausted429;
+    }
+    if lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
+    {
+        return ResumeErrorClass::RateLimitAmbiguous429;
+    }
+    if lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection reset")
+        || lower.contains("dns")
+        || lower.contains("network")
+        || lower.contains("proxy")
+    {
+        return ResumeErrorClass::TransientNetwork;
+    }
+    ResumeErrorClass::Unknown
+}
+
+pub fn classify_quota_window(reason: &str, reset_at: Option<f64>, now_ts: f64) -> QuotaWindowKind {
+    let lower = reason.to_ascii_lowercase();
+    let has_5h = lower.contains("5 hour") || lower.contains("5-hour") || lower.contains("5小时");
+    let has_week = lower.contains("weekly") || lower.contains("week") || lower.contains("每周");
+    if has_5h && has_week {
+        return QuotaWindowKind::Both;
+    }
+    if has_week {
+        return QuotaWindowKind::Weekly;
+    }
+    if has_5h {
+        return QuotaWindowKind::FiveHour;
+    }
+    if let Some(ts) = reset_at {
+        if ts - now_ts > 86_400.0 {
+            return QuotaWindowKind::Weekly;
+        }
+        return QuotaWindowKind::FiveHour;
+    }
+    QuotaWindowKind::Unknown
+}
+
+/// 生成单周期随机 Jitter 延迟（秒，默认 2–10 分钟 = 120–600 秒）。
+fn generate_jitter_secs(min_secs: u64, max_secs: u64, seed_text: &str, anchor: i64) -> u64 {
+    let lo = min_secs.min(max_secs);
+    let hi = max_secs.max(min_secs);
+    if lo == hi {
+        return lo;
+    }
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    seed_text.hash(&mut h);
+    anchor.hash(&mut h);
+    (now().to_bits()).hash(&mut h);
+    let span = hi - lo + 1;
+    lo + (h.finish() % span)
+}
+
+/// 计算唤醒稳定延迟（秒，默认 30–60 秒）。
+fn compute_wake_stabilize_secs(config: &AppConfig) -> f64 {
+    let lo = config.wake_stabilize_min_secs.max(30);
+    let hi = config.wake_stabilize_max_secs.max(lo).min(60);
+    ((lo + hi) / 2) as f64
+}
+
+/// 内存中维护的待验证基线（用于在 `VERIFY_GENERATION` 阶段 5–30 秒观察期内做 UIA 前后对比）。
+#[derive(Clone, Debug)]
+struct VerifyBaseline {
+    before: UiSessionInspection,
+    last_checked_at: f64,
+}
+
+/// 统一的 Windows UIA 自动续跑管理器。
 pub struct ResumeManager {
     store_path: PathBuf,
     cli_exe: PathBuf,
     scheduler: Arc<dyn WakeScheduler>,
-    executor: Arc<dyn ResumeExecutor>,
+    uia: Arc<dyn UiaBackend>,
+    quota_checker: Arc<dyn QuotaChecker>,
     records: Vec<PendingResume>,
-    /// 正在尝试恢复中的 session 集合（防止并发重复启动同一会话）。
-    in_flight: HashSet<String>,
-    /// 是否处于测试隔离模式（禁止校验磁盘目录或可放行自定义检查）。
+    verify_baselines: HashMap<String, VerifyBaseline>,
+    /// 测试隔离时可缩短 `VERIFY_GENERATION` 最小观察等待（生产默认 5 秒）。
+    pub verify_min_wait_secs: f64,
+    /// 测试隔离时可跳过工作目录存在性检查。
     pub skip_cwd_exists_check: bool,
+    /// 隔离测试模式（禁用跨进程全局互斥锁，避免与真实守护进程互相阻塞）。
+    pub isolate_mutex: bool,
 }
 
 impl ResumeManager {
-    pub fn new(
-        store_path: PathBuf,
-        cli_exe: PathBuf,
-        scheduler: Arc<dyn WakeScheduler>,
-        executor: Arc<dyn ResumeExecutor>,
-    ) -> Self {
-        let records = load_records(&store_path);
-        Self {
-            store_path,
-            cli_exe,
-            scheduler,
-            executor,
-            records,
-            in_flight: HashSet::new(),
-            skip_cwd_exists_check: false,
-        }
-    }
-
+    /// 生产环境构造：绑定真实 `WindowsTaskScheduler` + 原生 COM `WindowsUiaBackend` + `LiveQuotaChecker`。
     pub fn default_live(cli_exe: PathBuf) -> Self {
         Self::new(
             pending_resumes_path(),
             cli_exe,
-            Arc::new(crate::scheduler::WindowsTaskScheduler),
-            Arc::new(RealResumeExecutor::default()),
+            Arc::new(WindowsTaskScheduler),
+            Arc::new(WindowsUiaBackend),
+            Arc::new(LiveQuotaChecker),
         )
+    }
+
+    pub fn new(
+        store_path: PathBuf,
+        cli_exe: PathBuf,
+        scheduler: Arc<dyn WakeScheduler>,
+        uia: Arc<dyn UiaBackend>,
+        quota_checker: Arc<dyn QuotaChecker>,
+    ) -> Self {
+        let mut records = Self::load_records(&store_path);
+        // 兼容迁移旧版记录：统一设为 DesktopUia，不再保留遗留 CLI/Fork 标记
+        let mut migrated = false;
+        for r in &mut records {
+            if r.execution_mode != CodexExecutionMode::DesktopUia {
+                r.execution_mode = CodexExecutionMode::DesktopUia;
+                migrated = true;
+            }
+            if r.current_run_is_fork || r.fork_attempted {
+                r.current_run_is_fork = false;
+                migrated = true;
+            }
+            if r.target_session_title.is_none() && !r.minimal_context.trim().is_empty() {
+                r.target_session_title = Some(r.minimal_context.clone());
+                migrated = true;
+            }
+        }
+        let mgr = Self {
+            store_path,
+            cli_exe,
+            scheduler,
+            uia,
+            quota_checker,
+            records,
+            verify_baselines: HashMap::new(),
+            verify_min_wait_secs: 5.0,
+            skip_cwd_exists_check: false,
+            isolate_mutex: false,
+        };
+        if migrated {
+            mgr.persist();
+        }
+        mgr
     }
 
     pub fn records(&self) -> &[PendingResume] {
         &self.records
     }
 
-    pub fn save(&self) {
+    pub fn uia_backend(&self) -> Arc<dyn UiaBackend> {
+        self.uia.clone()
+    }
+
+    fn load_records(path: &Path) -> Vec<PendingResume> {
+        let Ok(bytes) = fs::read(path) else {
+            return Vec::new();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    fn persist(&self) {
         if let Ok(text) = serde_json::to_string_pretty(&self.records) {
             let _ = write_atomically(&self.store_path, format!("{text}\n").as_bytes());
         }
     }
 
-    /// 接收任务注册表发出的额度耗尽事件，写入待续跑队列并按模式安排定时唤醒。
+    /// 登记一条新的额度耗尽待续跑记录（保存完整目标会话防误发指纹，持久化单周期 Jitter）。
     pub fn enqueue_quota_event(
         &mut self,
         ev: QuotaInterruptionEvent,
         config: &AppConfig,
         now_ts: f64,
     ) -> Option<ResumeNotification> {
-        // 防重复入队：同一客户端同一会话已有待处理记录则仅刷新重置时间
-        if let Some(existing) = self.records.iter_mut().find(|r| {
-            r.client == ev.client && r.session_id == ev.session_id && r.status.is_pending()
-        }) {
-            if let Some(reset_at) = ev.quota_reset_at {
-                existing.quota_reset_at = Some(reset_at);
-                existing.next_attempt_at = reset_at + config.reset_safety_buffer_secs as f64;
-                existing.reset_time_source = ev.reset_time_source;
-                self.save();
+        // 同一 session_id 已有未完成待恢复任务时，仅刷新重置时间与上下文，绝不重复入队
+        let base_reset = ev
+            .quota_reset_at
+            .unwrap_or(now_ts + config.fallback_retry_interval_secs as f64);
+        let cycle_anchor = base_reset.floor() as i64;
+
+        let target_folder = ev
+            .cwd
+            .trim_end_matches(['\\', '/'])
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut keywords = Vec::new();
+        if target_folder.len() >= 2 {
+            keywords.push(target_folder.clone());
+        }
+        if !ev.minimal_context.trim().is_empty() && !keywords.contains(&ev.minimal_context) {
+            keywords.push(ev.minimal_context.clone());
+        }
+
+        // 只读探测当前目标应用进程路径（辅助后续校验，不阻塞 UI）
+        let detected_app_path = self
+            .uia
+            .inspect_app_windows(ev.client)
+            .ok()
+            .and_then(|wins| {
+                wins.first()
+                    .map(|w| (w.executable_path.clone(), w.window_title.clone()))
+            });
+
+        if let Some(existing) = self
+            .records
+            .iter_mut()
+            .find(|r| r.session_id == ev.session_id && r.status.is_pending())
+        {
+            let cycle_changed = existing.jitter_cycle_anchor != Some(cycle_anchor);
+            if cycle_changed {
+                let jitter = generate_jitter_secs(
+                    config.quota_jitter_min_secs,
+                    config.quota_jitter_max_secs,
+                    &existing.session_id,
+                    cycle_anchor,
+                );
+                existing.jitter_delay_secs = Some(jitter);
+                existing.jitter_cycle_anchor = Some(cycle_anchor);
+                existing.uia_action_dispatched = false;
+                existing.uia_dispatched_at = None;
             }
+            let jitter = existing
+                .jitter_delay_secs
+                .unwrap_or(config.quota_jitter_min_secs);
+            existing.quota_reset_at = ev.quota_reset_at;
+            existing.next_attempt_at =
+                base_reset + config.reset_safety_buffer_secs as f64 + jitter as f64;
+            existing.reason = ev.reason;
+            if let Some((path, title)) = detected_app_path {
+                if !path.is_empty() {
+                    existing.target_app_path = Some(path);
+                }
+                if !title.is_empty() {
+                    existing.target_window_title = Some(title);
+                }
+            }
+            self.persist();
+            self.sync_schedules_for_mode(config, now_ts);
             return None;
         }
 
-        // 补全 Codex 原会话元数据（目录、沙箱、审批模式、模型）
-        let (mut cwd, mut sandbox, mut approval, mut model) =
-            (ev.cwd.clone(), None, None, ev.model.clone());
-        if ev.client == ResumeClientKind::Codex {
-            let codex_home = codex_monitor::CodexRolloutMonitor::default_home();
-            if let Some(meta) = codex_monitor::read_thread_meta(&codex_home, &ev.session_id) {
-                if cwd.is_empty() && !meta.cwd.is_empty() {
-                    cwd = meta.cwd;
-                }
-                sandbox = meta.sandbox_policy;
-                approval = meta.approval_mode;
-                if model.is_none() {
-                    model = meta.model;
-                }
-            }
-        }
+        let jitter = generate_jitter_secs(
+            config.quota_jitter_min_secs,
+            config.quota_jitter_max_secs,
+            &ev.session_id,
+            cycle_anchor,
+        );
+        let next_attempt_at = base_reset + config.reset_safety_buffer_secs as f64 + jitter as f64;
+        let can_auto = ev.client.supports_uia_resume();
 
-        let can_auto = ev.client.supports_headless_resume();
-        let next_attempt_at = match ev.quota_reset_at {
-            Some(reset_at) if reset_at > now_ts => {
-                reset_at + config.reset_safety_buffer_secs as f64
-            }
-            _ => now_ts + config.fallback_retry_interval_secs.max(60) as f64,
-        };
-
-        let id = new_id();
-        let mut record = PendingResume {
-            id: id.clone(),
+        let rec = PendingResume {
+            id: new_id(),
             client: ev.client,
-            session_id: ev.session_id,
+            execution_mode: CodexExecutionMode::DesktopUia,
+            session_id: ev.session_id.clone(),
             task_id: ev.task_id,
-            cwd,
+            cwd: ev.cwd,
             interrupted_at: ev.interrupted_at,
-            reason: ev.reason,
+            reason: ev.reason.clone(),
             quota_reset_at: ev.quota_reset_at,
             reset_time_source: ev.reset_time_source,
-            minimal_context: ev.minimal_context,
-            sandbox_policy: sandbox,
-            approval_mode: approval,
-            model,
+            quota_window_kind: ev.quota_window_kind,
+            minimal_context: ev.minimal_context.clone(),
+            sandbox_policy: None,
+            approval_mode: None,
+            model: ev.model,
+            codex_cli_version: None,
             retry_count: 0,
             max_retries: config.max_resume_retries.max(1),
+            network_retry_count: 0,
+            jitter_delay_secs: Some(jitter),
+            jitter_cycle_anchor: Some(cycle_anchor),
+            wake_stabilize_until: None,
             next_attempt_at,
-            status: if can_auto {
-                ResumeStatus::WaitingQuota
-            } else {
-                ResumeStatus::ManualOnly
-            },
+            status: ResumeStatus::WaitingReset,
             can_auto_resume: can_auto,
             scheduler_task_name: None,
+            app_server_pid: None,
+            app_server_identity: None,
+            cli_pid: None,
+            fork_count: 0,
+            fork_attempted: false,
+            parent_session_id: None,
+            forked_session_id: None,
+            lock_recheck_count: 0,
+            manual_retry_requested: false,
+            current_run_is_fork: false,
+            stdout_log_path: None,
+            stderr_log_path: None,
+            last_success_event: None,
+            completed_at: None,
+            last_error_class: None,
             last_error: None,
-        };
-
-        let notification = if !can_auto {
-            ResumeNotification {
-                title: format!("{} 因额度耗尽暂停（需手动继续）", record.client.display_zh()),
-                body: format!(
-                    "已保存会话 {} 的恢复记录。当前桌面客户端暂不提供官方无头续跑接口，请在额度恢复后手动继续。",
-                    short_id(&record.session_id)
-                ),
-                is_error: false,
-            }
-        } else if config.auto_resume_enabled {
-            let body_extra = if config.quota_wait_mode == QuotaWaitMode::EnergySaving {
-                match self.scheduler.schedule_resume_wake(
-                    &record.id,
-                    record.next_attempt_at,
-                    &self.cli_exe,
-                ) {
-                    Ok(task_name) => {
-                        record.scheduler_task_name = Some(task_name);
-                        record.status = ResumeStatus::Scheduled;
-                        "（节能模式：已允许电脑睡眠并安排定时唤醒）".to_string()
-                    }
-                    Err(err) => {
-                        record.last_error = Some(err.to_string());
-                        log_warn(
-                            "resume",
-                            &format!("创建 WakeToRun 任务失败（不自动切入永久保活）: {err}"),
-                        );
-                        format!("（定时唤醒安排失败：{err}；保持节能模式，不私自切换永久保活）")
-                    }
-                }
-            } else {
-                record.status = ResumeStatus::Scheduled;
-                "（可靠续跑模式：等待期间保持系统唤醒，允许息屏）".to_string()
-            };
-            ResumeNotification {
-                title: format!("{} 额度耗尽，已安排自动续跑", record.client.display_zh()),
-                body: format!(
-                    "预计恢复时间：{}（来源：{}）{}",
-                    format_local_time(record.next_attempt_at),
-                    record.reset_time_source.label_zh(),
-                    body_extra
-                ),
-                is_error: false,
-            }
-        } else {
-            ResumeNotification {
-                title: format!("{} 因额度耗尽暂停", record.client.display_zh()),
-                body: "已记录待恢复会话（自动续跑当前为关闭状态，可在托盘手动启用或立即重试）。"
-                    .to_string(),
-                is_error: false,
-            }
+            checkpoint_completed_steps: Vec::new(),
+            checkpoint_pending_steps: Vec::new(),
+            requires_manual_fork_approval: false,
+            target_app_path: detected_app_path
+                .as_ref()
+                .map(|(p, _)| p.clone())
+                .filter(|s| !s.is_empty()),
+            target_window_title: detected_app_path
+                .as_ref()
+                .map(|(_, t)| t.clone())
+                .filter(|s| !s.is_empty()),
+            target_session_title: (!ev.minimal_context.trim().is_empty())
+                .then(|| ev.minimal_context.clone()),
+            target_task_fingerprint: (!target_folder.is_empty()).then_some(target_folder),
+            target_keywords: keywords,
+            last_observed_ui_state: None,
+            uia_action_dispatched: false,
+            uia_dispatched_at: None,
+            uia_last_transition_at: Some(now_ts),
         };
 
         log_info(
             "resume",
             &format!(
-                "登记待恢复任务 id={} client={:?} session={} next_attempt={}",
-                record.id,
-                record.client,
-                record.session_id,
-                format_local_time(record.next_attempt_at)
+                "已登记 Desktop UIA 待续跑任务 [{}] 会话={} 预计恢复={} (Jitter={}s)",
+                rec.client.display_zh(),
+                &rec.session_id[..rec.session_id.len().min(12)],
+                format_local_time(rec.next_attempt_at),
+                jitter
             ),
         );
-        self.records.push(record);
-        self.prune_old_terminal_records();
-        self.save();
-        Some(notification)
+        let eta_str = format_local_time(rec.next_attempt_at);
+        let client_lbl = rec.client.display_zh().to_string();
+        self.records.push(rec);
+        self.persist();
+        self.sync_schedules_for_mode(config, now_ts);
+
+        Some(ResumeNotification {
+            title: format!("{client_lbl} 额度耗尽，已安排 UIA 自动续跑"),
+            body: format!("预计 {eta_str}（含防并发 Jitter）通过 Windows UIA 续跑原会话。"),
+            is_error: false,
+        })
     }
 
-    /// 取消所有待恢复任务并清理其定时唤醒计划任务。
-    pub fn cancel_all(&mut self) -> usize {
-        let mut count = 0;
-        for rec in &mut self.records {
-            if rec.status.is_pending() || rec.status == ResumeStatus::ManualOnly {
-                rec.status = ResumeStatus::Canceled;
-                if let Some(tn) = rec.scheduler_task_name.take() {
-                    let _ = self.scheduler.delete_task(&tn);
-                }
-                count += 1;
-            }
-        }
-        if count > 0 {
-            self.save();
-            log_info("resume", &format!("用户取消了 {count} 个待恢复任务"));
-        }
-        count
+    /// 供测试或手工注入完整 `PendingResume` 记录（不触发真实外部副作用）。
+    pub fn insert_record_for_test(&mut self, rec: PendingResume) {
+        self.records.push(rec);
+        self.persist();
     }
 
-    /// 手动立即重试所有（或指定 ID 的）可自动续跑的待恢复任务。
-    pub fn request_retry_now(&mut self, id_filter: Option<&str>, now_ts: f64) -> usize {
-        let mut updated = 0;
+    /// 系统从睡眠/休眠恢复时触发 `SYSTEM_RESUME`（等待 30–60 秒稳定，避免网络和桌面尚未就绪）。
+    pub fn on_system_wake(&mut self, now_ts: f64, config: &AppConfig) {
+        let settle = compute_wake_stabilize_secs(config);
+        let mut changed = false;
         for rec in &mut self.records {
-            if id_filter.is_some_and(|id| rec.id != id) {
+            if !rec.can_auto_resume {
                 continue;
             }
-            if rec.can_auto_resume
-                && (rec.status.is_pending() || rec.status == ResumeStatus::Failed)
+            if matches!(
+                rec.status,
+                ResumeStatus::WaitingReset | ResumeStatus::RetryWait
+            ) && rec.next_attempt_at <= now_ts + 120.0
             {
-                rec.status = ResumeStatus::Scheduled;
-                rec.next_attempt_at = now_ts;
-                if rec.retry_count >= rec.max_retries {
-                    rec.retry_count = rec.max_retries.saturating_sub(1);
-                }
-                updated += 1;
+                rec.status = ResumeStatus::SystemResume;
+                rec.wake_stabilize_until = Some(now_ts + settle);
+                rec.uia_last_transition_at = Some(now_ts);
+                changed = true;
+                log_info(
+                    "resume",
+                    &format!(
+                        "系统唤醒触发 SYSTEM_RESUME：会话 {} 进入唤醒稳定等待 ({}s)",
+                        &rec.session_id[..rec.session_id.len().min(12)],
+                        settle as u64
+                    ),
+                );
             }
         }
-        if updated > 0 {
-            self.save();
+        if changed {
+            self.persist();
         }
-        updated
     }
 
-    /// 当用户切换额度等待模式或重启后同步计划任务。
+    /// 根据当前睡眠策略与 `auto_resume_enabled` 同步 Windows Task Scheduler (`WakeToRun`) 唤醒任务。
+    /// 升级迁移后确保不会遗留旧 CLI 计划任务。
     pub fn sync_schedules_for_mode(&mut self, config: &AppConfig, now_ts: f64) {
         let mut changed = false;
         for rec in &mut self.records {
-            if !rec.can_auto_resume || !rec.status.is_pending() {
-                continue;
-            }
-            if config.auto_resume_enabled && config.quota_wait_mode == QuotaWaitMode::EnergySaving {
-                if rec.scheduler_task_name.is_none() && rec.next_attempt_at > now_ts {
-                    if let Ok(tn) = self.scheduler.schedule_resume_wake(
-                        &rec.id,
-                        rec.next_attempt_at,
-                        &self.cli_exe,
-                    ) {
-                        rec.scheduler_task_name = Some(tn);
-                        rec.status = ResumeStatus::Scheduled;
+            let needs_wake_task = config.auto_resume_enabled
+                && config.quota_wait_mode == QuotaWaitMode::EnergySaving
+                && rec.can_auto_resume
+                && matches!(
+                    rec.status,
+                    ResumeStatus::WaitingReset | ResumeStatus::RetryWait
+                )
+                && rec.next_attempt_at > now_ts
+                && !exceeds_auto_wake_horizon(rec.next_attempt_at, now_ts, config);
+
+            if needs_wake_task {
+                if let Ok(task_name) =
+                    self.scheduler
+                        .schedule_resume_wake(&rec.id, rec.next_attempt_at, &self.cli_exe)
+                {
+                    if rec.scheduler_task_name.as_deref() != Some(&task_name) {
+                        rec.scheduler_task_name = Some(task_name);
                         changed = true;
                     }
                 }
-            } else if let Some(tn) = rec.scheduler_task_name.take() {
-                let _ = self.scheduler.delete_task(&tn);
+            } else if let Some(old_name) = rec.scheduler_task_name.take() {
+                let _ = self.scheduler.delete_task(&old_name);
                 changed = true;
             }
         }
         if changed {
-            self.save();
+            self.persist();
         }
     }
 
-    /// 定期或唤醒后触发：检查到期的待恢复任务并安全执行自动续跑。
+    /// 取消全部待恢复任务并删除其计划任务。
+    pub fn cancel_all(&mut self) -> usize {
+        let mut count = 0;
+        for rec in &mut self.records {
+            if rec.status.is_pending() || rec.status.is_attention_state() {
+                rec.status = ResumeStatus::Canceled;
+                if let Some(tn) = rec.scheduler_task_name.take() {
+                    let _ = self.scheduler.delete_task(&tn);
+                }
+                self.verify_baselines.remove(&rec.id);
+                count += 1;
+            }
+        }
+        let _ = self.scheduler.delete_all_owned_tasks();
+        if count > 0 {
+            log_info("resume", &format!("用户已取消 {count} 个待恢复任务"));
+            self.persist();
+        }
+        count
+    }
+
+    /// 用户手动点击「立即尝试恢复」：允许对等待中/失败/需人工处理的任务重新推进一次 UIA 流程。
+    pub fn request_retry_now(&mut self, target_id: Option<&str>, now_ts: f64) -> usize {
+        let mut count = 0;
+        for rec in &mut self.records {
+            if let Some(tid) = target_id {
+                if rec.id != tid {
+                    continue;
+                }
+            }
+            let retryable = rec.can_auto_resume
+                && !matches!(
+                    rec.status,
+                    ResumeStatus::Running
+                        | ResumeStatus::Completed
+                        | ResumeStatus::Canceled
+                        | ResumeStatus::AlreadyResumedByClient
+                );
+            if retryable {
+                rec.status = ResumeStatus::WaitingForDisplay;
+                rec.next_attempt_at = now_ts;
+                rec.wake_stabilize_until = None;
+                rec.manual_retry_requested = true;
+                rec.uia_action_dispatched = false;
+                rec.uia_dispatched_at = None;
+                rec.uia_last_transition_at = Some(now_ts);
+                self.verify_baselines.remove(&rec.id);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            log_info(
+                "resume",
+                &format!("用户手动触发 {count} 个待恢复任务立即执行 UIA 续跑"),
+            );
+            self.persist();
+        }
+        count
+    }
+
+    /// 每秒调度推进：按完整 UIA 状态机推进所有到期任务，绝不阻塞 Win32 UI 线程。
     pub fn process_due(
         &mut self,
         now_ts: f64,
         config: &AppConfig,
         registry: &mut TaskRegistry,
     ) -> Vec<ResumeNotification> {
-        let mut notifications = Vec::new();
+        let mut notes = Vec::new();
         if !config.auto_resume_enabled {
-            return notifications;
+            let _ = registry.set_uia_display_wake(false, "");
+            return notes;
         }
 
-        let due_indices: Vec<usize> = self
-            .records
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                r.can_auto_resume
-                    && matches!(
-                        r.status,
-                        ResumeStatus::WaitingQuota | ResumeStatus::Scheduled
-                    )
-                    && now_ts >= r.next_attempt_at
-            })
-            .map(|(i, _)| i)
-            .collect();
+        let _mutex_guard: Option<NamedMutexGuard> = if !self.isolate_mutex {
+            NamedMutexGuard::try_acquire(SCHEDULER_MUTEX_NAME, 0)
+        } else {
+            None
+        };
 
-        let mut modified = false;
-        for idx in due_indices {
-            let rec_snapshot = self.records[idx].clone();
-            let dedup_key = format!("{:?}:{}", rec_snapshot.client, rec_snapshot.session_id);
-            if !self.in_flight.insert(dedup_key.clone()) {
+        let mut changed = false;
+        let indices: Vec<usize> = (0..self.records.len()).collect();
+
+        for idx in indices {
+            let status = self.records[idx].status;
+            if !self.records[idx].can_auto_resume || !status.is_pending() {
                 continue;
             }
 
-            // 1. 先检查注册表或原客户端是否已在自行执行该会话（严禁重复启动同一会话！）
-            let already_in_registry = registry
-                .snapshot(&self.records)
-                .tasks
-                .iter()
-                .any(|t| t.session_id == rec_snapshot.session_id && t.state.keeps_awake());
-            if already_in_registry || self.executor.client_already_resumed(&rec_snapshot) {
-                let rec = &mut self.records[idx];
-                rec.status = ResumeStatus::AlreadyResumedByClient;
-                if let Some(tn) = rec.scheduler_task_name.take() {
-                    let _ = self.scheduler.delete_task(&tn);
-                }
-                log_info(
-                    "resume",
-                    &format!("原客户端已自行继续会话 {}，跳过自动恢复", rec.session_id),
-                );
-                self.in_flight.remove(&dedup_key);
-                modified = true;
-                continue;
-            }
-
-            // 2. 校验原项目目录有效性
-            if !self.skip_cwd_exists_check
-                && (rec_snapshot.cwd.trim().is_empty() || !Path::new(&rec_snapshot.cwd).is_dir())
-            {
-                let rec = &mut self.records[idx];
-                rec.status = ResumeStatus::Failed;
-                rec.last_error = Some(format!("原项目目录不存在: {}", rec.cwd));
-                if let Some(tn) = rec.scheduler_task_name.take() {
-                    let _ = self.scheduler.delete_task(&tn);
-                }
-                notifications.push(ResumeNotification {
-                    title: "自动续跑取消：项目目录不存在".to_string(),
-                    body: format!(
-                        "会话 {} 对应的目录 {} 已不存在。",
-                        short_id(&rec.session_id),
-                        rec.cwd
-                    ),
-                    is_error: true,
-                });
-                self.in_flight.remove(&dedup_key);
-                modified = true;
-                continue;
-            }
-
-            // 3. 核查额度是否已真正恢复；若未恢复则按真实重置时间或指数退避顺延
-            if let QuotaCheckOutcome::StillExhausted {
-                next_reset_at,
-                reason,
-            } = self.executor.check_quota(&rec_snapshot, config)
-            {
-                self.schedule_backoff(
-                    idx,
-                    now_ts,
-                    next_reset_at,
-                    &reason,
-                    config,
-                    &mut notifications,
-                );
-                self.in_flight.remove(&dedup_key);
-                modified = true;
-                continue;
-            }
-
-            // 4. 确认可恢复后，先向 TaskRegistry 登记运行任务并申请防睡眠保护，再拉起恢复命令！
-            self.records[idx].status = ResumeStatus::Resuming;
-            let agent_kind = match rec_snapshot.client {
-                ResumeClientKind::Codex => AgentKind::Codex,
-                ResumeClientKind::AntigravityCli | ResumeClientKind::AntigravityDesktop => {
-                    AgentKind::Antigravity
-                }
-            };
-
-            match self.executor.launch_resume(&rec_snapshot, config) {
-                Ok(pid_opt) => {
-                    let (session_id, minimal_context, cwd, model, client) = {
-                        let rec = &mut self.records[idx];
-                        rec.status = ResumeStatus::Resumed;
-                        rec.last_error = None;
-                        if let Some(tn) = rec.scheduler_task_name.take() {
-                            let _ = self.scheduler.delete_task(&tn);
+            match status {
+                ResumeStatus::WaitingReset | ResumeStatus::RetryWait => {
+                    if now_ts < self.records[idx].next_attempt_at {
+                        continue;
+                    }
+                    // 检查只读额度/网络状态（保留 401/403 熔断与 1/3/5m 有限网络退避）
+                    let check = self
+                        .quota_checker
+                        .check_quota(&self.records[idx], config, now_ts);
+                    match check {
+                        QuotaCheckOutcome::CircuitBreak {
+                            error_class,
+                            reason,
+                        } => {
+                            let rec = &mut self.records[idx];
+                            rec.status = ResumeStatus::ManualIntervention;
+                            rec.last_error_class = Some(error_class);
+                            rec.last_error = Some(reason.clone());
+                            rec.uia_last_transition_at = Some(now_ts);
+                            if let Some(tn) = rec.scheduler_task_name.take() {
+                                let _ = self.scheduler.delete_task(&tn);
+                            }
+                            log_error(
+                                "resume",
+                                &format!("触发安全熔断 [{}]: {reason}", error_class.label_zh()),
+                            );
+                            notes.push(ResumeNotification {
+                                title: format!("{} 自动续跑已熔断", rec.client.display_zh()),
+                                body: reason,
+                                is_error: true,
+                            });
+                            changed = true;
+                            continue;
                         }
-                        (
-                            rec.session_id.clone(),
-                            rec.minimal_context.clone(),
-                            rec.cwd.clone(),
-                            rec.model.clone(),
-                            rec.client,
-                        )
-                    };
-                    // 立即激活防睡眠保护
-                    let ev = AgentEventPayload {
-                        agent: agent_kind,
-                        session_id: session_id.clone(),
-                        event_name: "auto_resumed".to_string(),
-                        state: Some(TaskState::RunningReasoning),
-                        source: DetectionSource::OfficialLocalApi,
-                        title: Some(format!("{minimal_context} (自动续跑)")),
-                        cwd: Some(cwd),
-                        detail: Some("额度恢复后已自动继续原任务".to_string()),
-                        process_id: pid_opt,
-                        background_pids: Vec::new(),
-                        event_time: Some(now_ts),
-                        quota_reset_at: None,
-                        reset_time_source: None,
-                        error_message: None,
-                        fully_idle: None,
-                        model,
-                        client_kind: Some(client),
-                    };
-                    registry.ingest_event(ev, &self.records);
+                        QuotaCheckOutcome::StillExhausted {
+                            next_reset_at,
+                            window_kind,
+                            reason,
+                        } => {
+                            let rec = &mut self.records[idx];
+                            let new_reset = next_reset_at
+                                .unwrap_or(now_ts + config.fallback_retry_interval_secs as f64);
+                            let anchor = new_reset.floor() as i64;
+                            if rec.jitter_cycle_anchor != Some(anchor) {
+                                let j = generate_jitter_secs(
+                                    config.quota_jitter_min_secs,
+                                    config.quota_jitter_max_secs,
+                                    &rec.session_id,
+                                    anchor,
+                                );
+                                rec.jitter_delay_secs = Some(j);
+                                rec.jitter_cycle_anchor = Some(anchor);
+                            }
+                            let j = rec
+                                .jitter_delay_secs
+                                .unwrap_or(config.quota_jitter_min_secs);
+                            rec.quota_reset_at = next_reset_at;
+                            rec.quota_window_kind = window_kind;
+                            rec.next_attempt_at =
+                                new_reset + config.reset_safety_buffer_secs as f64 + j as f64;
+                            rec.status = ResumeStatus::WaitingReset;
+                            rec.last_error_class = Some(ResumeErrorClass::QuotaExhausted429);
+                            rec.last_error = Some(reason);
+                            rec.uia_last_transition_at = Some(now_ts);
+                            changed = true;
+                            continue;
+                        }
+                        QuotaCheckOutcome::TransientNetwork { reason } => {
+                            let rec = &mut self.records[idx];
+                            let n = rec.network_retry_count as usize;
+                            if n < NETWORK_BACKOFF_SECS.len()
+                                && rec.network_retry_count < config.max_network_retries
+                            {
+                                let backoff = NETWORK_BACKOFF_SECS[n];
+                                rec.network_retry_count += 1;
+                                rec.status = ResumeStatus::RetryWait;
+                                rec.next_attempt_at = now_ts + backoff as f64;
+                                rec.last_error_class = Some(ResumeErrorClass::TransientNetwork);
+                                rec.last_error = Some(format!(
+                                    "临时网络异常（第 {}/{} 次退避 {} 秒）: {reason}",
+                                    rec.network_retry_count,
+                                    config.max_network_retries.min(3),
+                                    backoff
+                                ));
+                                rec.uia_last_transition_at = Some(now_ts);
+                                log_warn("resume", rec.last_error.as_deref().unwrap_or(""));
+                            } else {
+                                rec.status = ResumeStatus::ManualIntervention;
+                                rec.last_error_class = Some(ResumeErrorClass::TransientNetwork);
+                                rec.last_error =
+                                    Some(format!("网络退避重试次数已用尽，请人工处理: {reason}"));
+                                notes.push(ResumeNotification {
+                                    title: format!("{} 自动续跑网络失败", rec.client.display_zh()),
+                                    body: rec.last_error.clone().unwrap_or_default(),
+                                    is_error: true,
+                                });
+                            }
+                            changed = true;
+                            continue;
+                        }
+                        QuotaCheckOutcome::Ready | QuotaCheckOutcome::Unknown => {}
+                    }
+
+                    // 进入 WAITING_FOR_DISPLAY
+                    self.records[idx].status = ResumeStatus::WaitingForDisplay;
+                    self.records[idx].uia_last_transition_at = Some(now_ts);
                     log_info(
                         "resume",
                         &format!(
-                            "自动续跑成功: {} session={} pid={:?}",
-                            client.display_zh(),
-                            session_id,
-                            pid_opt
+                            "状态流转 [{}]: WAITING_FOR_RESET -> WAITING_FOR_DISPLAY",
+                            self.records[idx].client.display_zh()
                         ),
                     );
-                    notifications.push(ResumeNotification {
-                        title: format!("{} 自动续跑已启动", client.display_zh()),
-                        body: format!(
-                            "已继续原会话 {} 并重新开启防睡眠保护。",
-                            short_id(&session_id)
+                    changed = true;
+                    // 立即在同一轮继续执行桌面与 UIA 检测
+                    if let Some(n) = self.advance_uia_pipeline(idx, now_ts, config, registry) {
+                        notes.push(n);
+                    }
+                }
+                ResumeStatus::SystemResume => {
+                    let until = self.records[idx].wake_stabilize_until.unwrap_or(now_ts);
+                    if now_ts < until {
+                        continue;
+                    }
+                    self.records[idx].wake_stabilize_until = None;
+                    self.records[idx].status = ResumeStatus::WaitingForDisplay;
+                    self.records[idx].uia_last_transition_at = Some(now_ts);
+                    log_info(
+                        "resume",
+                        &format!(
+                            "唤醒稳定期满 [{}]: SYSTEM_RESUME -> WAITING_FOR_DISPLAY",
+                            self.records[idx].client.display_zh()
                         ),
-                        is_error: false,
-                    });
-                }
-                Err(err) => {
-                    log_error("resume", &format!("自动续跑启动失败: {err}"));
-                    self.schedule_backoff(
-                        idx,
-                        now_ts,
-                        None,
-                        &err.to_string(),
-                        config,
-                        &mut notifications,
                     );
-                    // 恢复失败时确保释放无用的保活请求
-                    registry.reconcile_power(&self.records);
+                    changed = true;
+                    if let Some(n) = self.advance_uia_pipeline(idx, now_ts, config, registry) {
+                        notes.push(n);
+                    }
                 }
+                ResumeStatus::WaitingForUnlock => {
+                    // 低频检查桌面是否已经由用户手动解锁（默认每 10 秒，绝不绕过锁屏）
+                    let last_t = self.records[idx].uia_last_transition_at.unwrap_or(0.0);
+                    if now_ts - last_t < 10.0 && !self.records[idx].manual_retry_requested {
+                        continue;
+                    }
+                    self.records[idx].manual_retry_requested = false;
+                    self.records[idx].uia_last_transition_at = Some(now_ts);
+                    if let SessionLockState::Unlocked { desktop_name } =
+                        self.uia.check_session_unlocked()
+                    {
+                        log_info(
+                            "resume",
+                            &format!("检测到桌面已解锁 ({desktop_name}): WAITING_FOR_UNLOCK -> WAITING_FOR_DISPLAY"),
+                        );
+                        self.records[idx].status = ResumeStatus::WaitingForDisplay;
+                        self.records[idx].last_error = None;
+                        changed = true;
+                        if let Some(n) = self.advance_uia_pipeline(idx, now_ts, config, registry) {
+                            notes.push(n);
+                        }
+                    }
+                }
+                ResumeStatus::WaitingForDisplay
+                | ResumeStatus::CheckSessionUnlocked
+                | ResumeStatus::FindTargetWindow
+                | ResumeStatus::VerifyTargetSession
+                | ResumeStatus::InspectUiState
+                | ResumeStatus::FindContinueButton
+                | ResumeStatus::InvokeContinue => {
+                    changed = true;
+                    if let Some(n) = self.advance_uia_pipeline(idx, now_ts, config, registry) {
+                        notes.push(n);
+                    }
+                }
+                ResumeStatus::VerifyGeneration => {
+                    if let Some(n) = self.poll_verify_generation(idx, now_ts, config) {
+                        notes.push(n);
+                        changed = true;
+                    } else if self.records[idx].status != ResumeStatus::VerifyGeneration {
+                        changed = true;
+                    }
+                }
+                ResumeStatus::Running => {
+                    if let Some(n) = self.poll_running_completion(idx, now_ts) {
+                        notes.push(n);
+                        changed = true;
+                    }
+                }
+                _ => {}
             }
-
-            self.in_flight.remove(&dedup_key);
-            modified = true;
         }
 
-        if modified {
-            self.save();
+        // 仅当仍有任务处于需要亮屏的 UIA 交互阶段时维持临时 DisplayRequired；否则立即释放（不影响系统防睡眠）
+        let any_needs_display = self
+            .records
+            .iter()
+            .any(|r| r.can_auto_resume && r.status.needs_temp_display());
+        if !any_needs_display {
+            let _ = registry.set_uia_display_wake(false, "");
         }
-        notifications
+
+        if changed {
+            self.persist();
+            self.sync_schedules_for_mode(config, now_ts);
+        }
+        registry.reconcile_power(&self.records);
+        notes
     }
 
-    fn schedule_backoff(
+    /// 执行 `WAITING_FOR_DISPLAY -> CHECK_SESSION_UNLOCKED -> FIND_TARGET_WINDOW -> VERIFY_TARGET_SESSION
+    /// -> INSPECT_UI_STATE -> FIND_CONTINUE_BUTTON -> INVOKE_CONTINUE -> VERIFY_GENERATION` 全链路。
+    fn advance_uia_pipeline(
         &mut self,
         idx: usize,
         now_ts: f64,
-        hint_reset_at: Option<f64>,
-        reason: &str,
-        config: &AppConfig,
-        notifications: &mut Vec<ResumeNotification>,
-    ) {
-        let rec = &mut self.records[idx];
-        rec.retry_count += 1;
-        rec.last_error = Some(reason.to_string());
-        if let Some(tn) = rec.scheduler_task_name.take() {
-            let _ = self.scheduler.delete_task(&tn);
+        _config: &AppConfig,
+        registry: &mut TaskRegistry,
+    ) -> Option<ResumeNotification> {
+        let client = self.records[idx].client;
+        let adapter = adapter_for(client);
+
+        // 1. WAITING_FOR_DISPLAY：仅临时申请 DisplayRequired（不绕过锁屏，结束后立即释放）
+        self.records[idx].status = ResumeStatus::WaitingForDisplay;
+        self.records[idx].uia_last_transition_at = Some(now_ts);
+        if let Err(err) =
+            registry.set_uia_display_wake(true, "Agent Awake: UIA auto-resume display wake")
+        {
+            log_warn(
+                "uia",
+                &format!("申请临时亮屏失败（继续检测解锁状态）: {err}"),
+            );
         }
-        if rec.retry_count >= rec.max_retries {
-            rec.status = ResumeStatus::Failed;
-            notifications.push(ResumeNotification {
-                title: format!(
-                    "{} 自动续跑失败（已达最大重试次数）",
-                    rec.client.display_zh()
-                ),
-                body: format!(
-                    "会话 {} 重试 {} 次仍失败：{reason}",
-                    short_id(&rec.session_id),
-                    rec.retry_count
-                ),
+
+        // 2. CHECK_SESSION_UNLOCKED：严禁因屏幕亮起就认为已解锁，严禁操作锁屏界面
+        self.records[idx].status = ResumeStatus::CheckSessionUnlocked;
+        match self.uia.check_session_unlocked() {
+            SessionLockState::Unlocked { desktop_name } => {
+                log_info(
+                    "uia",
+                    &format!(
+                        "桌面已解锁 ({desktop_name})，开始定位 {} 目标窗口",
+                        adapter.app_name()
+                    ),
+                );
+            }
+            SessionLockState::Locked { reason } | SessionLockState::Unknown { reason } => {
+                let rec = &mut self.records[idx];
+                rec.status = ResumeStatus::WaitingForUnlock;
+                rec.last_error_class = Some(ResumeErrorClass::SessionLocked);
+                rec.last_error = Some(reason.clone());
+                rec.uia_last_transition_at = Some(now_ts);
+                log_warn("uia", &format!("进入 WAITING_FOR_UNLOCK: {reason}"));
+                return Some(ResumeNotification {
+                    title: format!("{} 自动续跑等待桌面解锁", rec.client.display_zh()),
+                    body: format!("{reason}；解锁后将自动继续 UIA 检测。"),
+                    is_error: false,
+                });
+            }
+        }
+
+        // 3. FIND_TARGET_WINDOW：每次恢复均重新枚举并定位窗口，绝不依赖旧 HWND
+        self.records[idx].status = ResumeStatus::FindTargetWindow;
+        let windows = match self.uia.inspect_app_windows(client) {
+            Ok(w) => w,
+            Err(err) => {
+                let rec = &mut self.records[idx];
+                rec.status = ResumeStatus::ManualIntervention;
+                rec.last_error_class = Some(ResumeErrorClass::UiaUnsupported);
+                rec.last_error = Some(format!(
+                    "Windows UIA 读取失败（已禁止盲目输入，请人工继续）: {err}"
+                ));
+                rec.uia_last_transition_at = Some(now_ts);
+                log_error("uia", rec.last_error.as_deref().unwrap_or(""));
+                return Some(ResumeNotification {
+                    title: format!("{} UIA 读取失败，需人工处理", rec.client.display_zh()),
+                    body: rec.last_error.clone().unwrap_or_default(),
+                    is_error: true,
+                });
+            }
+        };
+
+        // 4. VERIFY_TARGET_SESSION：严格多重核验，防止发错会话
+        self.records[idx].status = ResumeStatus::VerifyTargetSession;
+        let spec = TargetSessionSpec::from_pending(&self.records[idx]);
+        let target_window = match adapter.verify_target_session(&windows, &spec) {
+            TargetMatchOutcome::Matched {
+                window,
+                match_evidence,
+            } => {
+                log_info("uia", &format!("目标会话核验通过: {match_evidence}"));
+                self.records[idx].target_window_title = Some(window.window_title.clone());
+                if !window.executable_path.is_empty() {
+                    self.records[idx].target_app_path = Some(window.executable_path.clone());
+                }
+                window
+            }
+            TargetMatchOutcome::TargetNotFound { reason } => {
+                let rec = &mut self.records[idx];
+                rec.status = ResumeStatus::TargetNotFound;
+                rec.last_error_class = Some(ResumeErrorClass::ThreadNotFound);
+                rec.last_error = Some(reason.clone());
+                rec.uia_last_transition_at = Some(now_ts);
+                log_warn("uia", &format!("进入 TARGET_NOT_FOUND: {reason}"));
+                return Some(ResumeNotification {
+                    title: format!("未找到 {} 窗口", rec.client.display_zh()),
+                    body: format!("{reason}；已停止自动续跑（不回退 CLI）。"),
+                    is_error: true,
+                });
+            }
+            TargetMatchOutcome::TargetUnverified { reason } => {
+                let rec = &mut self.records[idx];
+                rec.status = ResumeStatus::TargetUnverified;
+                rec.last_error_class = Some(ResumeErrorClass::TargetUnverified);
+                rec.last_error = Some(reason.clone());
+                rec.uia_last_transition_at = Some(now_ts);
+                log_warn(
+                    "uia",
+                    &format!("进入 TARGET_UNVERIFIED（禁止发送任何内容）: {reason}"),
+                );
+                return Some(ResumeNotification {
+                    title: format!("{} 目标会话无法确认，已中止续跑", rec.client.display_zh()),
+                    body: reason,
+                    is_error: true,
+                });
+            }
+            TargetMatchOutcome::UiaUnsupported { reason } => {
+                let _ = write_uia_audit_report(self.uia.as_ref());
+                let rec = &mut self.records[idx];
+                rec.status = ResumeStatus::UiaUnsupported;
+                rec.last_error_class = Some(ResumeErrorClass::UiaUnsupported);
+                rec.last_error = Some(reason.clone());
+                rec.uia_last_transition_at = Some(now_ts);
+                log_warn("uia", &format!("进入 UIA_UNSUPPORTED: {reason}"));
+                return Some(ResumeNotification {
+                    title: format!("{} 界面不支持原生 UIA，请手动继续", rec.client.display_zh()),
+                    body: reason,
+                    is_error: true,
+                });
+            }
+        };
+
+        // 5. INSPECT_UI_STATE
+        self.records[idx].status = ResumeStatus::InspectUiState;
+        let inspection = adapter.inspect_ui_state(&target_window);
+        self.records[idx].last_observed_ui_state = Some(inspection.summary.clone());
+        log_info("uia", &format!("界面状态检测: {}", inspection.summary));
+
+        // 若目标应用已经正在生成中，说明用户或应用已自行继续，直接跳过
+        if inspection.is_generating {
+            let rec = &mut self.records[idx];
+            rec.status = ResumeStatus::AlreadyResumedByClient;
+            rec.last_error = None;
+            rec.uia_last_transition_at = Some(now_ts);
+            if let Some(tn) = rec.scheduler_task_name.take() {
+                let _ = self.scheduler.delete_task(&tn);
+            }
+            log_info(
+                "uia",
+                "目标会话当前已处于生成状态，标记 ALREADY_RESUMED_BY_CLIENT",
+            );
+            return Some(ResumeNotification {
+                title: format!("{} 已自行继续运行", rec.client.display_zh()),
+                body: "检测到目标会话正在生成中，已跳过重复续跑。".to_string(),
+                is_error: false,
+            });
+        }
+
+        // 硬防重复护栏：同一恢复周期内已经发送过一次继续动作，严禁再次点击或重发“继续”
+        if self.records[idx].uia_action_dispatched {
+            log_warn(
+                "uia",
+                "检测到本周期已发送过 UIA 续跑指令，严禁重复发送，转入人工确认",
+            );
+            self.records[idx].status = ResumeStatus::ManualIntervention;
+            self.records[idx].last_error =
+                Some("本周期已执行过一次 UIA 续跑动作，为防止重复发送已停止自动重试".to_string());
+            return None;
+        }
+
+        // 6. FIND_CONTINUE_BUTTON & 7. INVOKE_CONTINUE（优先 Continue/Retry Invoke，其次空输入框回退）
+        self.records[idx].status = ResumeStatus::FindContinueButton;
+        self.records[idx].status = ResumeStatus::InvokeContinue;
+        self.records[idx].retry_count += 1;
+
+        match execute_uia_resume_action(self.uia.as_ref(), &target_window, &inspection) {
+            UiaActionResult::InvokedButton {
+                button_name,
+                method,
+            } => {
+                let rec = &mut self.records[idx];
+                rec.uia_action_dispatched = true;
+                rec.uia_dispatched_at = Some(now_ts);
+                rec.status = ResumeStatus::VerifyGeneration;
+                rec.last_success_event = Some(format!("UIA 点击 `{button_name}` ({method})"));
+                rec.last_error = None;
+                rec.uia_last_transition_at = Some(now_ts);
+                self.verify_baselines.insert(
+                    rec.id.clone(),
+                    VerifyBaseline {
+                        before: inspection,
+                        last_checked_at: now_ts,
+                    },
+                );
+                log_info(
+                    "uia",
+                    &format!("已通过 {method} 点击按钮 `{button_name}`，进入 VERIFY_GENERATION（等待 5–30s 确认生成态）"),
+                );
+                None
+            }
+            UiaActionResult::SubmittedInput { method, text } => {
+                let rec = &mut self.records[idx];
+                rec.uia_action_dispatched = true;
+                rec.uia_dispatched_at = Some(now_ts);
+                rec.status = ResumeStatus::VerifyGeneration;
+                rec.last_success_event =
+                    Some(format!("UIA 输入 `{text}` 并发送单次 Enter ({method})"));
+                rec.last_error = None;
+                rec.uia_last_transition_at = Some(now_ts);
+                self.verify_baselines.insert(
+                    rec.id.clone(),
+                    VerifyBaseline {
+                        before: inspection,
+                        last_checked_at: now_ts,
+                    },
+                );
+                log_info(
+                    "uia",
+                    &format!("已通过 {method} 发送 `{text}`，进入 VERIFY_GENERATION（等待 5–30s 确认生成态）"),
+                );
+                None
+            }
+            UiaActionResult::Aborted {
+                reason,
+                needs_manual,
+            } => {
+                let rec = &mut self.records[idx];
+                rec.status = if needs_manual {
+                    ResumeStatus::ManualIntervention
+                } else {
+                    ResumeStatus::AlreadyResumedByClient
+                };
+                rec.last_error = Some(reason.clone());
+                rec.uia_last_transition_at = Some(now_ts);
+                log_warn("uia", &format!("中止自动输入: {reason}"));
+                Some(ResumeNotification {
+                    title: format!("{} 自动续跑已中止，请人工继续", rec.client.display_zh()),
+                    body: reason,
+                    is_error: needs_manual,
+                })
+            }
+            UiaActionResult::Failed { reason } => {
+                let rec = &mut self.records[idx];
+                rec.status = ResumeStatus::ResumeFailed;
+                rec.last_error_class = Some(classify_resume_error(&reason));
+                rec.last_error = Some(reason.clone());
+                rec.uia_last_transition_at = Some(now_ts);
+                log_error("uia", &format!("UIA 续跑动作失败: {reason}"));
+                Some(ResumeNotification {
+                    title: format!("{} UIA 自动续跑失败", rec.client.display_zh()),
+                    body: reason,
+                    is_error: true,
+                })
+            }
+        }
+    }
+
+    /// 8. VERIFY_GENERATION：点击或发送后等待 5–30 秒，使用 UIA 核实是否真正进入生成态。
+    ///    绝不重复点击或重复发送“继续”碰运气！
+    fn poll_verify_generation(
+        &mut self,
+        idx: usize,
+        now_ts: f64,
+        config: &AppConfig,
+    ) -> Option<ResumeNotification> {
+        let rec_id = self.records[idx].id.clone();
+        let client = self.records[idx].client;
+        let dispatched_at = self.records[idx].uia_dispatched_at.unwrap_or(now_ts);
+        let timeout_secs = config.startup_verify_timeout_secs.clamp(5, 30) as f64;
+        let elapsed = now_ts - dispatched_at;
+
+        // 首次至少等待 `verify_min_wait_secs`（生产默认 5 秒），给界面留出反馈时间
+        if elapsed < self.verify_min_wait_secs {
+            return None;
+        }
+        // 每 3 秒采样一次 UIA，避免高频轮询消耗 CPU
+        if let Some(base) = self.verify_baselines.get_mut(&rec_id) {
+            if now_ts - base.last_checked_at < 3.0 && elapsed < timeout_secs {
+                return None;
+            }
+            base.last_checked_at = now_ts;
+        }
+
+        let adapter = adapter_for(client);
+        let spec = TargetSessionSpec::from_pending(&self.records[idx]);
+        let windows = match self.uia.inspect_app_windows(client) {
+            Ok(w) => w,
+            Err(err) => {
+                if elapsed >= timeout_secs {
+                    self.verify_baselines.remove(&rec_id);
+                    let rec = &mut self.records[idx];
+                    rec.status = ResumeStatus::UiaTimeout;
+                    rec.last_error_class = Some(ResumeErrorClass::UiaTimeout);
+                    rec.last_error = Some(format!("生成确认期间 UIA 读取失败: {err}"));
+                    return Some(ResumeNotification {
+                        title: format!("{} 续跑状态无法确认", rec.client.display_zh()),
+                        body: rec.last_error.clone().unwrap_or_default(),
+                        is_error: true,
+                    });
+                }
+                return None;
+            }
+        };
+
+        // 确认当前会话仍然是原目标会话
+        let window = match adapter.verify_target_session(&windows, &spec) {
+            TargetMatchOutcome::Matched { window, .. } => window,
+            _ => {
+                self.verify_baselines.remove(&rec_id);
+                let rec = &mut self.records[idx];
+                rec.status = ResumeStatus::ManualIntervention;
+                rec.last_error_class = Some(ResumeErrorClass::TargetUnverified);
+                rec.last_error = Some(
+                    "续跑验证期间目标会话已切换或丢失，已停止自动操作，请人工确认".to_string(),
+                );
+                return Some(ResumeNotification {
+                    title: format!("{} 续跑验证中断", rec.client.display_zh()),
+                    body: rec.last_error.clone().unwrap_or_default(),
+                    is_error: true,
+                });
+            }
+        };
+
+        let after = adapter.inspect_ui_state(&window);
+        self.records[idx].last_observed_ui_state = Some(after.summary.clone());
+
+        let before = self
+            .verify_baselines
+            .get(&rec_id)
+            .map(|b| b.before.clone())
+            .unwrap_or_else(|| after.clone());
+
+        if let Some(evidence) = verify_generation_started(&before, &after) {
+            self.verify_baselines.remove(&rec_id);
+            let rec = &mut self.records[idx];
+            rec.status = ResumeStatus::Running;
+            rec.last_success_event = Some(format!("UIA 确认进入生成状态: {evidence}"));
+            rec.last_error = None;
+            rec.uia_last_transition_at = Some(now_ts);
+            log_info("uia", &format!("VERIFY_GENERATION -> RUNNING: {evidence}"));
+            return Some(ResumeNotification {
+                title: format!("{} 已确认自动续跑开始生成", rec.client.display_zh()),
+                body: evidence,
+                is_error: false,
+            });
+        }
+
+        if elapsed >= timeout_secs {
+            self.verify_baselines.remove(&rec_id);
+            let rec = &mut self.records[idx];
+            rec.status = ResumeStatus::UiaTimeout;
+            rec.last_error_class = Some(ResumeErrorClass::UiaTimeout);
+            rec.last_error = Some(format!(
+                "发送续跑指令 {} 秒后 UIA 未检测到生成中状态（绝不重复发送，请人工确认）",
+                timeout_secs as u64
+            ));
+            rec.uia_last_transition_at = Some(now_ts);
+            log_warn("uia", rec.last_error.as_deref().unwrap_or(""));
+            return Some(ResumeNotification {
+                title: format!("{} 续跑确认超时，请人工检查", rec.client.display_zh()),
+                body: rec.last_error.clone().unwrap_or_default(),
                 is_error: true,
             });
-            return;
         }
-        // 指数退避：120s, 240s, 480s, 960s, 1800s（若接口给出了更晚的真实重置时间则采用重置时间）
-        let backoff = (120.0 * 2f64.powi((rec.retry_count - 1) as i32)).min(1800.0);
-        let next_ts = hint_reset_at
-            .filter(|&t| t > now_ts)
-            .map(|t| t + config.reset_safety_buffer_secs as f64)
-            .unwrap_or(now_ts + backoff);
-        rec.next_attempt_at = next_ts;
-        rec.status = ResumeStatus::Scheduled;
-        if config.quota_wait_mode == QuotaWaitMode::EnergySaving {
-            if let Ok(tn) =
-                self.scheduler
-                    .schedule_resume_wake(&rec.id, rec.next_attempt_at, &self.cli_exe)
-            {
-                rec.scheduler_task_name = Some(tn);
+
+        None
+    }
+
+    /// 9. RUNNING：任务确认运行后，低频识别界面生成结束状态并记录完成事件。
+    fn poll_running_completion(&mut self, idx: usize, now_ts: f64) -> Option<ResumeNotification> {
+        let last_t = self.records[idx].uia_last_transition_at.unwrap_or(0.0);
+        if now_ts - last_t < 8.0 {
+            return None;
+        }
+        self.records[idx].uia_last_transition_at = Some(now_ts);
+
+        let client = self.records[idx].client;
+        let adapter = adapter_for(client);
+        let spec = TargetSessionSpec::from_pending(&self.records[idx]);
+        let Ok(windows) = self.uia.inspect_app_windows(client) else {
+            return None;
+        };
+        let TargetMatchOutcome::Matched { window, .. } =
+            adapter.verify_target_session(&windows, &spec)
+        else {
+            return None;
+        };
+        let after = adapter.inspect_ui_state(&window);
+        self.records[idx].last_observed_ui_state = Some(after.summary.clone());
+
+        if !after.is_generating {
+            let rec = &mut self.records[idx];
+            if after.quota_notice_detected {
+                rec.status = ResumeStatus::ManualIntervention;
+                rec.last_error_class = Some(ResumeErrorClass::QuotaExhausted429);
+                rec.last_error =
+                    Some("续跑期间再次检测到额度限制提示，已暂停等待人工处理".to_string());
+                return Some(ResumeNotification {
+                    title: format!("{} 再次遇到额度限制", rec.client.display_zh()),
+                    body: rec.last_error.clone().unwrap_or_default(),
+                    is_error: true,
+                });
             }
-        }
-        log_warn(
-            "resume",
-            &format!(
-                "会话 {} 续跑延迟（第 {}/{} 次），下次尝试：{}，原因：{}",
-                rec.session_id,
-                rec.retry_count,
-                rec.max_retries,
-                format_local_time(next_ts),
-                reason
-            ),
-        );
-    }
-
-    fn prune_old_terminal_records(&mut self) {
-        if self.records.len() > 40 {
-            let mut active: Vec<PendingResume> = self
-                .records
-                .iter()
-                .filter(|r| r.status.is_pending() || r.status == ResumeStatus::ManualOnly)
-                .cloned()
-                .collect();
-            let mut finished: Vec<PendingResume> = self
-                .records
-                .iter()
-                .filter(|r| !r.status.is_pending() && r.status != ResumeStatus::ManualOnly)
-                .cloned()
-                .collect();
-            if finished.len() > 20 {
-                let start = finished.len() - 20;
-                finished = finished.split_off(start);
+            rec.status = ResumeStatus::Completed;
+            rec.completed_at = Some(now_ts);
+            rec.last_success_event = Some("UIA 检测到目标会话生成结束，任务已完成".to_string());
+            if let Some(tn) = rec.scheduler_task_name.take() {
+                let _ = self.scheduler.delete_task(&tn);
             }
-            active.extend(finished);
-            self.records = active;
+            log_info(
+                "uia",
+                "RUNNING -> COMPLETED: UIA 检测到生成结束，已记录完成事件",
+            );
+            return Some(ResumeNotification {
+                title: format!("{} 自动续跑任务已完成", rec.client.display_zh()),
+                body: "已检测到目标会话生成结束并清理定时唤醒任务。".to_string(),
+                is_error: false,
+            });
         }
-    }
-
-    pub fn cleanup_all_schedules(&self) -> usize {
-        self.scheduler.delete_all_owned_tasks().unwrap_or(0)
-    }
-}
-
-fn load_records(path: &Path) -> Vec<PendingResume> {
-    let Ok(bytes) = fs::read(path) else {
-        return Vec::new();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
-}
-
-fn short_id(id: &str) -> &str {
-    if id.len() > 12 {
-        &id[..12]
-    } else {
-        id
-    }
-}
-
-/// 启动官方续跑子进程，将 stderr 落盘并在 1.2 秒内检查是否瞬间非零退出，避免将启动报错误报为“续跑成功”。
-fn spawn_and_verify_resume(
-    mut cmd: std::process::Command,
-    resume_id: &str,
-    label: &str,
-) -> AppResult<Option<i32>> {
-    let err_log =
-        crate::config::log_dir().join(format!("resume-{}.stderr.log", short_id(resume_id)));
-    if let Some(parent) = err_log.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let stderr_stdio = fs::File::create(&err_log)
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr_stdio);
-    system::detach_command(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AppError::msg(format!("启动 {label} 失败: {e}")))?;
-    let pid = child.id() as i32;
-
-    // 短暂观察 1.2 秒：若 CLI 参数校验或环境检查立即失败，立刻捕获真实退出码与 stderr
-    for _ in 0..6 {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(Some(pid));
-                }
-                let detail = fs::read(&err_log)
-                    .map(|b| system::decode_windows_output(&b))
-                    .unwrap_or_default();
-                let snippet: String = detail.trim().chars().take(240).collect();
-                return Err(AppError::msg(format!(
-                    "{label} 启动后立即失败 ({status}): {snippet}"
-                )));
-            }
-            Ok(None) => {}
-            Err(_) => break,
-        }
-    }
-    Ok(Some(pid))
-}
-
-/// 供单元测试与集成测试使用的模拟续跑执行器。
-#[derive(Clone, Default)]
-pub struct FakeResumeExecutor {
-    pub already_resumed_sessions: Arc<Mutex<HashSet<String>>>,
-    pub quota_outcome: Arc<Mutex<Option<QuotaCheckOutcome>>>,
-    pub launched_sessions: Arc<Mutex<Vec<String>>>,
-    pub fail_launch: Arc<Mutex<bool>>,
-}
-
-impl ResumeExecutor for FakeResumeExecutor {
-    fn client_already_resumed(&self, record: &PendingResume) -> bool {
-        self.already_resumed_sessions
-            .lock()
-            .unwrap()
-            .contains(&record.session_id)
-    }
-
-    fn check_quota(&self, _record: &PendingResume, _config: &AppConfig) -> QuotaCheckOutcome {
-        self.quota_outcome
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or(QuotaCheckOutcome::Ready)
-    }
-
-    fn launch_resume(&self, record: &PendingResume, _config: &AppConfig) -> AppResult<Option<i32>> {
-        if *self.fail_launch.lock().unwrap() {
-            return Err(AppError::msg("模拟续跑命令失败"));
-        }
-        self.launched_sessions
-            .lock()
-            .unwrap()
-            .push(record.session_id.clone());
-        Ok(Some(9999))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::power::FakePower;
-    use crate::scheduler::FakeScheduler;
-
-    fn sample_quota_event(
-        client: ResumeClientKind,
-        sid: &str,
-        reset_at: f64,
-    ) -> QuotaInterruptionEvent {
-        QuotaInterruptionEvent {
-            client,
-            session_id: sid.to_string(),
-            task_id: "t-1".to_string(),
-            cwd: "E:\\TestProj".to_string(),
-            interrupted_at: 1_000_000.0,
-            reason: "usage_limit_exceeded".to_string(),
-            quota_reset_at: Some(reset_at),
-            reset_time_source: ResetTimeSource::RateLimitTimestamp,
-            minimal_context: "Codex · TestProj".to_string(),
-            model: Some("gpt-6.1-sol".to_string()),
-        }
-    }
-
-    #[test]
-    fn full_quota_wait_wake_resume_and_dedup_lifecycle() {
-        let dir = std::env::temp_dir().join(format!("agent-awake-resume-{}", new_id()));
-        let store = dir.join("pending_resumes.json");
-        let sched = Arc::new(FakeScheduler::default());
-        let exec = Arc::new(FakeResumeExecutor::default());
-        let power = FakePower::default();
-        let clock = Arc::new(Mutex::new(1_000_000.0));
-        let c = clock.clone();
-        let mut reg = TaskRegistry::with_providers(
-            Box::new(power.clone()),
-            AppConfig::default(),
-            Box::new(move || *c.lock().unwrap()),
-            Box::new(|pid| Some(format!("id-{pid}"))),
-        );
-        let cfg = AppConfig::default();
-
-        let mut mgr = ResumeManager::new(
-            store.clone(),
-            PathBuf::from("C:\\Tools\\agent-awake.exe"),
-            sched.clone(),
-            exec.clone(),
-        );
-        mgr.skip_cwd_exists_check = true;
-
-        // 1. 入队并创建 WakeToRun 计划任务
-        let n = mgr.enqueue_quota_event(
-            sample_quota_event(ResumeClientKind::Codex, "s-1", 1_003_600.0),
-            &cfg,
-            1_000_000.0,
-        );
-        assert!(n.is_some());
-        assert_eq!(sched.list_owned_tasks().unwrap().len(), 1);
-        assert!(!power.active(), "模式 A 等待期间允许睡眠");
-
-        // 2. 模拟程序重启后从持久化文件恢复队列
-        let mut mgr2 = ResumeManager::new(
-            store.clone(),
-            PathBuf::from("C:\\Tools\\agent-awake.exe"),
-            sched.clone(),
-            exec.clone(),
-        );
-        mgr2.skip_cwd_exists_check = true;
-        assert_eq!(mgr2.records().len(), 1);
-
-        // 3. 到达恢复时间前额度尚未恢复 -> 指数退避重试
-        *exec.quota_outcome.lock().unwrap() = Some(QuotaCheckOutcome::StillExhausted {
-            next_reset_at: Some(1_004_000.0),
-            reason: "未重置".into(),
-        });
-        *clock.lock().unwrap() = 1_003_630.0;
-        mgr2.process_due(1_003_630.0, &cfg, &mut reg);
-        assert_eq!(mgr2.records()[0].retry_count, 1);
-        assert!(exec.launched_sessions.lock().unwrap().is_empty());
-
-        // 4. 额度真正恢复 -> 续跑成功并重新阻止睡眠，且绝不重复启动
-        *exec.quota_outcome.lock().unwrap() = Some(QuotaCheckOutcome::Ready);
-        *clock.lock().unwrap() = 1_004_030.0;
-        let notes = mgr2.process_due(1_004_030.0, &cfg, &mut reg);
-        assert_eq!(notes.len(), 1);
-        assert_eq!(mgr2.records()[0].status, ResumeStatus::Resumed);
-        assert_eq!(exec.launched_sessions.lock().unwrap().len(), 1);
-        assert!(power.active(), "续跑成功后必须重新阻止睡眠");
-        assert!(sched.list_owned_tasks().unwrap().is_empty());
-
-        // 再次 tick 不得重复启动同一任务
-        mgr2.process_due(1_004_050.0, &cfg, &mut reg);
-        assert_eq!(exec.launched_sessions.lock().unwrap().len(), 1);
-
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn skips_when_client_already_resumed_and_marks_antigravity_desktop_manual() {
-        let dir = std::env::temp_dir().join(format!("agent-awake-resume2-{}", new_id()));
-        let store = dir.join("pending_resumes.json");
-        let sched = Arc::new(FakeScheduler::default());
-        let exec = Arc::new(FakeResumeExecutor::default());
-        let mut reg = TaskRegistry::new(Box::new(FakePower::default()), AppConfig::default());
-        let cfg = AppConfig::default();
-
-        let mut mgr = ResumeManager::new(
-            store,
-            PathBuf::from("C:\\Tools\\agent-awake.exe"),
-            sched.clone(),
-            exec.clone(),
-        );
-        mgr.skip_cwd_exists_check = true;
-
-        // Codex 会话已被原客户端自行恢复
-        exec.already_resumed_sessions
-            .lock()
-            .unwrap()
-            .insert("s-already".into());
-        mgr.enqueue_quota_event(
-            sample_quota_event(ResumeClientKind::Codex, "s-already", 1_000_100.0),
-            &cfg,
-            1_000_000.0,
-        );
-        mgr.process_due(1_000_200.0, &cfg, &mut reg);
-        assert_eq!(
-            mgr.records()[0].status,
-            ResumeStatus::AlreadyResumedByClient
-        );
-        assert!(exec.launched_sessions.lock().unwrap().is_empty());
-
-        // Antigravity Desktop 诚实标记为 ManualOnly
-        mgr.enqueue_quota_event(
-            sample_quota_event(
-                ResumeClientKind::AntigravityDesktop,
-                "agy-desk-1",
-                1_000_500.0,
-            ),
-            &cfg,
-            1_000_000.0,
-        );
-        assert_eq!(mgr.records()[1].status, ResumeStatus::ManualOnly);
-        assert!(!mgr.records()[1].can_auto_resume);
-
-        // 用户取消待恢复任务后不再执行
-        mgr.enqueue_quota_event(
-            sample_quota_event(ResumeClientKind::Codex, "s-cancel", 1_000_500.0),
-            &cfg,
-            1_000_000.0,
-        );
-        assert!(mgr.cancel_all() >= 1);
-        mgr.process_due(1_001_000.0, &cfg, &mut reg);
-        assert!(exec.launched_sessions.lock().unwrap().is_empty());
-
-        let _ = fs::remove_dir_all(dir);
+        None
     }
 }

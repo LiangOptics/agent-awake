@@ -19,5 +19,6 @@ pub mod signal;
 pub mod system;
 #[cfg(windows)]
 pub mod ui;
+pub mod uia;
 #[cfg(windows)]
 pub mod win_ui;

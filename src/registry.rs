@@ -1,7 +1,7 @@
 //! 统一 Task Registry 与防误判状态机。
 //! Codex 与 Antigravity 分别维护独立任务集合，最终汇总至唯一的 Windows Power Manager。
 
-use crate::config::{log_info, log_warn, AppConfig};
+use crate::config::{log_error, log_info, log_warn, AppConfig};
 use crate::models::*;
 use crate::power::PowerAsserting;
 use crate::system;
@@ -34,6 +34,7 @@ impl TaskKey {
 #[derive(Clone, Debug)]
 pub struct QuotaInterruptionEvent {
     pub client: ResumeClientKind,
+    pub execution_mode: CodexExecutionMode,
     pub session_id: String,
     pub task_id: String,
     pub cwd: String,
@@ -41,11 +42,12 @@ pub struct QuotaInterruptionEvent {
     pub reason: String,
     pub quota_reset_at: Option<f64>,
     pub reset_time_source: ResetTimeSource,
+    pub quota_window_kind: QuotaWindowKind,
     pub minimal_context: String,
     pub model: Option<String>,
 }
 
-/// 统一任务注册表与防睡眠决策中心。
+/// 统一任务注册表与防睡眠决策中心（唯一权威 `EffectivePowerState` 计算源）。
 pub struct TaskRegistry {
     tasks: BTreeMap<TaskKey, TaskRecord>,
     power: Box<dyn PowerAsserting>,
@@ -54,8 +56,16 @@ pub struct TaskRegistry {
     pub config: AppConfig,
     /// 用户主动暂停防睡眠。
     pub power_paused: bool,
-    /// 临时保持唤醒截止时间（epoch seconds）；Some(f64::INFINITY) 表示持续保持直到取消。
+    /// 临时保持唤醒开始时间（Unix 秒）。
+    pub temp_hold_started_at: Option<f64>,
+    /// 临时保持唤醒绝对截止时间（epoch seconds）；Some(f64::INFINITY) 表示持续保持直到取消。
     pub manual_hold_until: Option<f64>,
+    /// 唯一权威系统电源生效状态。
+    pub effective_power_state: EffectivePowerState,
+    /// 最近一次 Windows 电源 API 调用错误（含 Win32 错误码）。
+    pub power_request_error: Option<String>,
+    /// 标记配置发生自动变更（如临时保持到期恢复原策略），供守护进程持久化。
+    pub config_dirty: bool,
     pub last_error: Option<String>,
     pub codex_hooks_installed: bool,
     pub antigravity_hooks_installed: bool,
@@ -84,14 +94,18 @@ impl TaskRegistry {
         clock: ClockFn,
         process_identity: IdentityFn,
     ) -> Self {
-        Self {
+        let mut reg = Self {
             tasks: BTreeMap::new(),
             power,
             clock,
             process_identity,
             config,
             power_paused: false,
+            temp_hold_started_at: None,
             manual_hold_until: None,
+            effective_power_state: EffectivePowerState::AutoIdle,
+            power_request_error: None,
+            config_dirty: false,
             last_error: None,
             codex_hooks_installed: false,
             antigravity_hooks_installed: false,
@@ -99,7 +113,52 @@ impl TaskRegistry {
             event_seq: 0,
             quota_events: Vec::new(),
             ended_sessions: BTreeMap::new(),
+        };
+        reg.restore_persisted_temp_hold();
+        reg.reconcile_power(&[]);
+        reg
+    }
+
+    /// 启动时从 `config.json` 恢复持久化的临时保持唤醒状态（严格按绝对到期时间，绝不重置时长）。
+    fn restore_persisted_temp_hold(&mut self) {
+        let now_ts = self.current_time();
+        if let Some(until) = self.config.temp_hold_until {
+            if !until.is_finite() || now_ts < until {
+                self.temp_hold_started_at = self.config.temp_hold_started_at.or(Some(now_ts));
+                self.manual_hold_until = Some(until);
+                let rem_mins = ((until - now_ts).max(0.0) / 60.0).ceil() as u64;
+                log_info(
+                    "registry",
+                    &format!(
+                        "重启恢复临时保持唤醒：剩余约 {rem_mins} 分钟（预计到期 {}）",
+                        format_local_time(until)
+                    ),
+                );
+            } else {
+                // 启动时发现已到期：立即恢复之前的睡眠策略，绝不重新获得完整时长
+                if let Some(prev) = self.config.temp_hold_prev_mode.take() {
+                    self.config.quota_wait_mode = prev;
+                }
+                self.config.temp_hold_started_at = None;
+                self.config.temp_hold_until = None;
+                self.temp_hold_started_at = None;
+                self.manual_hold_until = None;
+                self.config_dirty = true;
+                log_info(
+                    "registry",
+                    &format!(
+                        "重启检测到持久化临时保持唤醒已到期，已立即恢复原睡眠策略：{}",
+                        self.config.quota_wait_mode.label_zh()
+                    ),
+                );
+            }
         }
+    }
+
+    pub fn take_config_dirty(&mut self) -> bool {
+        let dirty = self.config_dirty;
+        self.config_dirty = false;
+        dirty
     }
 
     pub fn current_time(&self) -> f64 {
@@ -114,7 +173,29 @@ impl TaskRegistry {
         self.power.is_active()
     }
 
+    pub fn is_display_wake_active(&self) -> bool {
+        self.power.is_display_active()
+    }
+
+    /// UIA 唤醒桌面期间的临时亮屏请求（与系统防睡眠完全独立，释放时绝不影响系统防睡眠）。
+    pub fn set_uia_display_wake(&mut self, active: bool, reason: &str) -> Result<(), String> {
+        if active {
+            self.power.activate_display_temp(reason)
+        } else {
+            self.power.deactivate_display_temp();
+            Ok(())
+        }
+    }
+
     pub fn set_power_paused(&mut self, paused: bool) {
+        self.set_power_paused_with_pending(paused, &[]);
+    }
+
+    pub fn set_power_paused_with_pending(
+        &mut self,
+        paused: bool,
+        pending_resumes: &[PendingResume],
+    ) {
         self.power_paused = paused;
         log_info(
             "registry",
@@ -124,19 +205,184 @@ impl TaskRegistry {
                 "用户恢复防睡眠保护"
             },
         );
-        self.reconcile_power(&[]);
+        self.reconcile_power(pending_resumes);
+    }
+
+    /// 原子切换睡眠策略：先调用 Windows 电源 API 并校验返回值，失败则回滚到原有有效策略，绝不伪报成功。
+    pub fn set_sleep_policy(
+        &mut self,
+        mode: QuotaWaitMode,
+        pending_resumes: &[PendingResume],
+    ) -> Result<(), String> {
+        let prev_mode = self.config.quota_wait_mode;
+        self.config.quota_wait_mode = mode;
+
+        // 若当前不在暂停态且需要保持系统唤醒，立即同步调用 Windows 电源 API 并检查返回值
+        if !self.power_paused {
+            let (desired_state, should_hold, reason) =
+                self.compute_effective_power_state(pending_resumes);
+            if should_hold {
+                if let Err(err) = self.power.activate(&reason) {
+                    // 严格回滚到切换前的有效策略，绝不假装成功
+                    self.config.quota_wait_mode = prev_mode;
+                    self.effective_power_state = EffectivePowerState::PowerRequestFailed;
+                    self.power_request_error = Some(err.clone());
+                    self.last_error = Some(err.clone());
+                    log_error(
+                        "power",
+                        &format!(
+                            "切换睡眠策略为 {} 失败（已回滚保留原策略 {}）: {err}",
+                            mode.label_zh(),
+                            prev_mode.label_zh()
+                        ),
+                    );
+                    return Err(err);
+                }
+                self.power_request_error = None;
+                self.clear_power_last_error();
+                self.effective_power_state = desired_state;
+            } else {
+                self.power.deactivate();
+                self.power_request_error = None;
+                self.clear_power_last_error();
+                self.effective_power_state = desired_state;
+            }
+        } else {
+            self.reconcile_power(pending_resumes);
+        }
+
+        // 若用户在临时保持唤醒期间主动手动切换了底层睡眠策略，也同步更新到期后恢复目标
+        if self.manual_hold_until.is_some() {
+            self.config.temp_hold_prev_mode = Some(mode);
+        }
+        self.config_dirty = true;
+        log_info(
+            "power",
+            &format!(
+                "已切换睡眠策略为 {}（当前生效状态：{} [{}]，系统防睡眠={}）",
+                mode.label_zh(),
+                self.effective_power_state.label_zh(),
+                self.effective_power_state.code_str(),
+                self.power.is_active()
+            ),
+        );
+        Ok(())
+    }
+
+    /// 设置自定义小时数（1–24 整数）的临时保持唤醒，并持久化绝对到期时间。
+    pub fn set_temp_hold_hours(
+        &mut self,
+        hours: u32,
+        pending_resumes: &[PendingResume],
+    ) -> Result<f64, String> {
+        if !(1..=24).contains(&hours) {
+            return Err("临时保持小时数必须是 1 到 24 之间的整数".to_string());
+        }
+        let secs = f64::from(hours) * 3600.0;
+        self.set_manual_hold_with_pending(Some(secs), pending_resumes)?;
+        Ok(self
+            .manual_hold_until
+            .unwrap_or_else(|| self.current_time() + secs))
     }
 
     pub fn set_manual_hold(&mut self, seconds: Option<f64>) {
-        let t = self.current_time();
-        self.manual_hold_until = seconds.map(|s| if s <= 0.0 { f64::INFINITY } else { t + s });
-        log_info("registry", &format!("更新手动临时保持唤醒: {:?}", seconds));
-        self.reconcile_power(&[]);
+        let _ = self.set_manual_hold_with_pending(seconds, &[]);
+    }
+
+    pub fn set_manual_hold_with_pending(
+        &mut self,
+        seconds: Option<f64>,
+        pending_resumes: &[PendingResume],
+    ) -> Result<(), String> {
+        let now_ts = self.current_time();
+        let prev_started = self.temp_hold_started_at;
+        let prev_until = self.manual_hold_until;
+        let prev_saved_mode = self.config.temp_hold_prev_mode;
+
+        if let Some(s) = seconds {
+            let until = if s <= 0.0 { f64::INFINITY } else { now_ts + s };
+            if self.config.temp_hold_prev_mode.is_none() {
+                self.config.temp_hold_prev_mode = Some(self.config.quota_wait_mode);
+            }
+            self.temp_hold_started_at = Some(now_ts);
+            self.manual_hold_until = Some(until);
+            self.config.temp_hold_started_at = Some(now_ts);
+            self.config.temp_hold_until = until.is_finite().then_some(until);
+
+            if !self.power_paused {
+                let (desired_state, _, reason) =
+                    self.compute_effective_power_state(pending_resumes);
+                if let Err(err) = self.power.activate(&reason) {
+                    // 回滚临时保持状态
+                    self.temp_hold_started_at = prev_started;
+                    self.manual_hold_until = prev_until;
+                    self.config.temp_hold_started_at = prev_started;
+                    self.config.temp_hold_until = prev_until.filter(|v| v.is_finite());
+                    self.config.temp_hold_prev_mode = prev_saved_mode;
+                    self.effective_power_state = EffectivePowerState::PowerRequestFailed;
+                    self.power_request_error = Some(err.clone());
+                    self.last_error = Some(err.clone());
+                    log_error("power", &format!("开启临时保持唤醒失败: {err}"));
+                    return Err(err);
+                }
+                self.power_request_error = None;
+                self.clear_power_last_error();
+                self.effective_power_state = desired_state;
+            }
+            self.config_dirty = true;
+            log_info(
+                "registry",
+                &format!(
+                    "已开启临时保持唤醒（时长 {} 秒，预计结束 {}）",
+                    s as u64,
+                    if until.is_finite() {
+                        format_local_time(until)
+                    } else {
+                        "手动取消前".to_string()
+                    }
+                ),
+            );
+            Ok(())
+        } else {
+            self.clear_manual_hold_with_pending(pending_resumes);
+            Ok(())
+        }
     }
 
     pub fn clear_manual_hold(&mut self) {
+        self.clear_manual_hold_with_pending(&[]);
+    }
+
+    pub fn clear_manual_hold_with_pending(&mut self, pending_resumes: &[PendingResume]) {
+        let was_active = self.manual_hold_until.is_some() || self.config.temp_hold_until.is_some();
+        self.temp_hold_started_at = None;
         self.manual_hold_until = None;
-        self.reconcile_power(&[]);
+        self.config.temp_hold_started_at = None;
+        self.config.temp_hold_until = None;
+        if let Some(prev) = self.config.temp_hold_prev_mode.take() {
+            self.config.quota_wait_mode = prev;
+        }
+        if was_active {
+            self.config_dirty = true;
+            log_info(
+                "registry",
+                &format!(
+                    "已取消临时保持唤醒，恢复原睡眠策略：{}",
+                    self.config.quota_wait_mode.label_zh()
+                ),
+            );
+        }
+        self.reconcile_power(pending_resumes);
+    }
+
+    fn clear_power_last_error(&mut self) {
+        if self
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Power") || e.contains("电源请求"))
+        {
+            self.last_error = None;
+        }
     }
 
     /// 处理来自 Hooks / Rollout 日志 / Antigravity 状态接口 / MCP 的统一事件。
@@ -226,10 +472,16 @@ impl TaskRegistry {
                     ResetTimeSource::ConfiguredFallback
                 });
 
+            let exec_mode = ev
+                .execution_mode
+                .or_else(|| self.tasks.get(&key).and_then(|t| t.execution_mode))
+                .unwrap_or_default();
+
             self.tasks.remove(&key);
             self.ended_sessions.insert(key, ev_time);
             self.quota_events.push(QuotaInterruptionEvent {
                 client,
+                execution_mode: exec_mode,
                 session_id: ev.session_id.clone(),
                 task_id: task_id.clone(),
                 cwd,
@@ -237,6 +489,7 @@ impl TaskRegistry {
                 reason: reason.clone(),
                 quota_reset_at: ev.quota_reset_at,
                 reset_time_source: reset_source,
+                quota_window_kind: ev.quota_window_kind.unwrap_or_default(),
                 minimal_context: title,
                 model: ev.model.clone(),
             });
@@ -418,6 +671,9 @@ impl TaskRegistry {
                     existing.background_pids.push(pair);
                 }
             }
+            if ev.execution_mode.is_some() {
+                existing.execution_mode = ev.execution_mode;
+            }
             existing.id.clone()
         } else {
             let id = new_id();
@@ -451,6 +707,9 @@ impl TaskRegistry {
                 background_pids: bg_pairs,
                 expires_at: None,
                 detail: ev.detail.clone(),
+                execution_mode: ev.execution_mode.or_else(|| {
+                    (ev.agent == AgentKind::Codex).then_some(CodexExecutionMode::DesktopUia)
+                }),
             };
             log_info(
                 "registry",
@@ -506,6 +765,7 @@ impl TaskRegistry {
             background_pids: Vec::new(),
             expires_at: Some(now_ts + ttl),
             detail: Some("MCP 租约保活".to_string()),
+            execution_mode: None,
         };
         self.tasks.insert(key, rec);
         self.reconcile_power(pending_resumes);
@@ -578,10 +838,12 @@ impl TaskRegistry {
                 event_time: Some(now_ts),
                 quota_reset_at: None,
                 reset_time_source: None,
+                quota_window_kind: None,
                 error_message: None,
                 fully_idle: Some(false),
                 model: None,
                 client_kind: Some(ResumeClientKind::AntigravityDesktop),
+                execution_mode: None,
             };
             self.ingest_event(ev, pending_resumes);
         }
@@ -632,11 +894,24 @@ impl TaskRegistry {
     pub fn tick(&mut self, pending_resumes: &[PendingResume]) {
         let now_ts = self.current_time();
 
-        // 清理已过期的临时手动保持唤醒
+        // 清理已过期的临时手动保持唤醒，并自动恢复之前的睡眠策略（与任务防睡眠完全独立）
         if let Some(until) = self.manual_hold_until {
             if until.is_finite() && now_ts >= until {
+                self.temp_hold_started_at = None;
                 self.manual_hold_until = None;
-                log_info("registry", "临时保持唤醒已到期自动释放");
+                self.config.temp_hold_started_at = None;
+                self.config.temp_hold_until = None;
+                if let Some(prev) = self.config.temp_hold_prev_mode.take() {
+                    self.config.quota_wait_mode = prev;
+                }
+                self.config_dirty = true;
+                log_info(
+                    "registry",
+                    &format!(
+                        "临时保持唤醒已到期自动释放，已恢复原睡眠策略：{}",
+                        self.config.quota_wait_mode.label_zh()
+                    ),
+                );
             }
         }
 
@@ -776,34 +1051,42 @@ impl TaskRegistry {
         self.reconcile_power(pending_resumes);
     }
 
-    /// 唯一电源仲裁出口：汇总 Codex、Antigravity、手动保持唤醒及模式 B 额度等待策略。
+    /// 唯一电源仲裁出口：汇总活跃任务、临时保持唤醒、UIA 续跑与手动保持唤醒策略。
+    /// 只有当全部防睡眠来源都失效后，才撤销 `PowerRequestSystemRequired`。
     pub fn reconcile_power(&mut self, pending_resumes: &[PendingResume]) {
         if self.power_paused {
             self.power.deactivate();
+            self.effective_power_state = EffectivePowerState::AutoIdle;
+            self.power_request_error = None;
             return;
         }
 
-        let (should_hold, reason) = self.compute_power_decision(pending_resumes);
+        let (desired_state, should_hold, reason) =
+            self.compute_effective_power_state(pending_resumes);
         if should_hold {
             if let Err(err) = self.power.activate(&reason) {
+                self.effective_power_state = EffectivePowerState::PowerRequestFailed;
+                self.power_request_error = Some(err.clone());
                 self.last_error = Some(err.clone());
-                log_warn("power", &format!("申请防睡眠失败: {err}"));
+                log_error("power", &format!("申请防睡眠失败: {err}"));
             } else {
-                // 电源申请成功时清除历史电源错误
-                if self
-                    .last_error
-                    .as_deref()
-                    .is_some_and(|e| e.contains("Power"))
-                {
-                    self.last_error = None;
-                }
+                self.effective_power_state = desired_state;
+                self.power_request_error = None;
+                self.clear_power_last_error();
             }
         } else {
             self.power.deactivate();
+            self.effective_power_state = EffectivePowerState::AutoIdle;
+            self.power_request_error = None;
+            self.clear_power_last_error();
         }
     }
 
-    fn compute_power_decision(&self, pending_resumes: &[PendingResume]) -> (bool, String) {
+    /// 计算唯一权威 `EffectivePowerState`（任务、临时保持、UIA 续跑与手动保持相互独立，任一有效即禁止系统睡眠）。
+    fn compute_effective_power_state(
+        &self,
+        pending_resumes: &[PendingResume],
+    ) -> (EffectivePowerState, bool, String) {
         let mut active_agents = Vec::new();
         let codex_count = self
             .tasks
@@ -823,56 +1106,95 @@ impl TaskRegistry {
             active_agents.push(format!("Antigravity({agy_count})"));
         }
 
+        // 来源 1：活跃 AI 任务
         if !active_agents.is_empty() {
             return (
+                EffectivePowerState::TaskKeepAwake,
                 true,
                 format!("Agent Awake: {} 任务执行中", active_agents.join(" + ")),
             );
         }
 
+        // 来源 2：用户临时保持唤醒（独立于任务，未到期前始终生效）
         if let Some(until) = self.manual_hold_until {
             if !until.is_finite() || self.current_time() < until {
-                return (true, "Agent Awake: 用户临时保持唤醒".to_string());
+                return (
+                    EffectivePowerState::TemporaryKeepAwake,
+                    true,
+                    "Windows 系统睡眠已禁止，显示器允许正常关闭。".to_string(),
+                );
             }
         }
 
-        // 模式 B（仅用户主动开启）：在有可自动续跑的待恢复任务时保持系统唤醒（显示器仍允许关闭）
-        if self.config.auto_resume_enabled
-            && self.config.quota_wait_mode == QuotaWaitMode::ReliableResume
-            && pending_resumes
-                .iter()
-                .any(|r| r.can_auto_resume && r.status.is_pending())
+        // 来源 3：正在执行 UIA 自动续跑流程（含唤醒稳定、亮屏检查、UIA 操作与生成确认）
+        if pending_resumes
+            .iter()
+            .any(|r| r.can_auto_resume && r.status.is_active_execution())
         {
             return (
+                EffectivePowerState::ResumeKeepAwake,
                 true,
-                "Agent Awake: 模式 B 可靠续跑等待额度恢复（允许息屏）".to_string(),
+                "正在执行 Windows UIA 自动续跑，暂时保持系统唤醒。".to_string(),
+            );
+        }
+
+        // 来源 4：用户主动设置保持唤醒策略（不休眠，允许息屏）—— 即使有效任务数为 0 也必须立即生效！
+        if self.config.quota_wait_mode == QuotaWaitMode::ReliableResume {
+            return (
+                EffectivePowerState::ManualKeepAwake,
+                true,
+                "Windows 系统睡眠已禁止，显示器允许正常关闭。".to_string(),
             );
         }
 
         (
+            EffectivePowerState::AutoIdle,
             false,
             "所有任务空闲，已恢复 Windows 原有睡眠策略".to_string(),
         )
     }
 
-    /// 退出前强制释放电源请求。
+    /// 退出前强制释放所有电源请求（系统防睡眠 + 临时亮屏）。
     pub fn shutdown(&mut self) {
         self.tasks.clear();
-        self.manual_hold_until = None;
+        self.power.deactivate_display_temp();
         self.power.deactivate();
+        self.effective_power_state = EffectivePowerState::AutoIdle;
     }
 
-    /// 生成供托盘界面、CLI 与 MCP 使用的完整状态快照。
+    /// 生成供托盘界面、CLI 与 MCP 使用的完整状态快照（全部状态唯一派生自 `EffectivePowerState`）。
     pub fn snapshot(&self, pending_resumes: &[PendingResume]) -> StatusSnapshot {
         let now_ts = self.current_time();
         let codex = self.summarize_agent(AgentKind::Codex, self.codex_hooks_installed);
         let antigravity =
             self.summarize_agent(AgentKind::Antigravity, self.antigravity_hooks_installed);
         let total_active_tasks = codex.active_task_count + antigravity.active_task_count;
-        let (_, reason) = if self.power_paused {
-            (false, "用户已暂停防睡眠保护".to_string())
+
+        let (eff_state, reason) = if self.power_paused {
+            (
+                EffectivePowerState::AutoIdle,
+                "用户已暂停防睡眠保护".to_string(),
+            )
+        } else if self.effective_power_state == EffectivePowerState::PowerRequestFailed {
+            (
+                EffectivePowerState::PowerRequestFailed,
+                self.power_request_error
+                    .clone()
+                    .unwrap_or_else(|| "Windows 电源请求失败".to_string()),
+            )
         } else {
-            self.compute_power_decision(pending_resumes)
+            let (computed, should_hold, r) = self.compute_effective_power_state(pending_resumes);
+            // 防状态分裂：若计算认为应保持唤醒但底层电源句柄未激活，以真实底层状态为准
+            if should_hold && !self.power.is_active() {
+                (
+                    EffectivePowerState::PowerRequestFailed,
+                    self.power_request_error
+                        .clone()
+                        .unwrap_or_else(|| "Windows 电源请求未生效".to_string()),
+                )
+            } else {
+                (computed, r)
+            }
         };
 
         let mut sources = BTreeSet::new();
@@ -881,24 +1203,37 @@ impl TaskRegistry {
         }
         if self.manual_hold_until.is_some() {
             sources.insert(DetectionSource::ManualHold.label_zh().to_string());
+        } else if eff_state == EffectivePowerState::ManualKeepAwake {
+            sources.insert("手动保持唤醒策略".to_string());
         }
 
         let has_pending_resume = pending_resumes
             .iter()
-            .any(|r| r.status.is_pending() || r.status == ResumeStatus::ManualOnly);
+            .any(|r| r.status.is_pending() || r.status.is_attention_state());
+        let has_resume_failure = pending_resumes.iter().any(|r| {
+            matches!(
+                r.status,
+                ResumeStatus::TargetNotFound
+                    | ResumeStatus::TargetUnverified
+                    | ResumeStatus::UiaUnsupported
+                    | ResumeStatus::UiaTimeout
+                    | ResumeStatus::ResumeFailed
+                    | ResumeStatus::ManualIntervention
+            )
+        });
         let next_resume_at = pending_resumes
             .iter()
-            .filter(|r| r.can_auto_resume && r.status.is_pending())
+            .filter(|r| r.can_auto_resume && r.status.is_waiting_trigger())
             .map(|r| r.next_attempt_at)
             .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
-        let tray_color = if self.last_error.is_some()
-            || pending_resumes
-                .iter()
-                .any(|r| r.status == ResumeStatus::Failed)
+        let tray_color = if eff_state == EffectivePowerState::PowerRequestFailed
+            || self.power_request_error.is_some()
+            || self.last_error.is_some()
+            || has_resume_failure
         {
             TrayColor::Red
-        } else if self.power.is_active() {
+        } else if eff_state.is_keeping_awake() && self.power.is_active() {
             TrayColor::Green
         } else if has_pending_resume {
             TrayColor::Yellow
@@ -909,9 +1244,12 @@ impl TaskRegistry {
         StatusSnapshot {
             version: VERSION.to_string(),
             updated_at: now_ts,
+            effective_power_state: eff_state,
+            power_request_error: self.power_request_error.clone(),
             preventing_sleep: self.power.is_active(),
             prevent_reason: reason,
             power_paused: self.power_paused,
+            temp_hold_started_at: self.temp_hold_started_at,
             manual_hold_until: self.manual_hold_until,
             tray_color,
             total_active_tasks,
@@ -920,7 +1258,9 @@ impl TaskRegistry {
             detection_sources: sources.into_iter().collect(),
             tasks: self.tasks.values().cloned().collect(),
             auto_resume_enabled: self.config.auto_resume_enabled,
+            allow_desktop_lock_fork: false,
             quota_wait_mode: self.config.quota_wait_mode,
+            codex_execution_mode: CodexExecutionMode::DesktopUia,
             pending_resumes: pending_resumes.to_vec(),
             next_resume_at,
             last_error: self.last_error.clone(),
@@ -1052,10 +1392,12 @@ mod tests {
                 event_time: None,
                 quota_reset_at: None,
                 reset_time_source: None,
+                quota_window_kind: None,
                 error_message: None,
                 fully_idle: None,
                 model: None,
                 client_kind: None,
+                execution_mode: None,
             }
         }
     }
@@ -1186,32 +1528,18 @@ mod tests {
             "模式 A 额度等待期间应释放防睡眠允许睡眠"
         );
 
-        // 若用户主动切换至模式 B，则持有系统唤醒请求
-        env.reg.config.quota_wait_mode = QuotaWaitMode::ReliableResume;
-        let pending = vec![PendingResume {
-            id: "r1".into(),
-            client: ResumeClientKind::Codex,
-            session_id: "c5".into(),
-            task_id: "t1".into(),
-            cwd: "E:\\ProjectA".into(),
-            interrupted_at: 1_000_000.0,
-            reason: "usage_limit_exceeded".into(),
-            quota_reset_at: Some(1_003_600.0),
-            reset_time_source: ResetTimeSource::RateLimitTimestamp,
-            minimal_context: "Codex · ProjectA".into(),
-            sandbox_policy: None,
-            approval_mode: None,
-            model: None,
-            retry_count: 0,
-            max_retries: 5,
-            next_attempt_at: 1_003_620.0,
-            status: ResumeStatus::Scheduled,
-            can_auto_resume: true,
-            scheduler_task_name: None,
-            last_error: None,
-        }];
-        env.reg.reconcile_power(&pending);
-        assert!(env.power.active(), "模式 B 应保持唤醒");
+        // 若用户主动切换至保持唤醒策略，则立即持有系统唤醒请求
+        env.reg
+            .set_sleep_policy(QuotaWaitMode::ReliableResume, &[])
+            .unwrap();
+        assert!(
+            env.power.active(),
+            "切换到保持唤醒策略后即使无任务也必须立即保持唤醒"
+        );
+        assert_eq!(
+            env.reg.snapshot(&[]).effective_power_state,
+            EffectivePowerState::ManualKeepAwake
+        );
     }
 
     #[test]

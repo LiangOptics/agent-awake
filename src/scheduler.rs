@@ -10,6 +10,14 @@ use std::sync::{Arc, Mutex};
 
 pub const TASK_FOLDER: &str = r"\AgentAwake";
 
+/// Windows 计划任务运行状态诊断快照（只读查询，用于复查日志）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScheduledTaskRunInfo {
+    pub last_run_time: Option<String>,
+    pub last_task_result: Option<String>,
+    pub next_run_time: Option<String>,
+}
+
 /// 计划任务调度器抽象（支持注入 FakeScheduler 以进行隔离测试）。
 pub trait WakeScheduler: Send + Sync {
     /// 创建一个带 `WakeToRun=true` 的一次性唤醒任务，在 `run_at_epoch` 触发 `cli_exe resume-tick --id <resume_id>`。
@@ -28,6 +36,12 @@ pub trait WakeScheduler: Send + Sync {
 
     /// 列出 `\AgentAwake\` 命名空间下现存任务名。
     fn list_owned_tasks(&self) -> AppResult<Vec<String>>;
+
+    /// 只读查询指定计划任务的 LastRunTime / LastTaskResult / NextRunTime（用于复查诊断日志）。
+    fn query_task_run_info(&self, task_name: &str) -> Option<ScheduledTaskRunInfo> {
+        let _ = task_name;
+        None
+    }
 }
 
 /// 真实 Windows Task Scheduler 实现（使用 `schtasks.exe` + UTF-16 XML `WakeToRun`）。
@@ -208,6 +222,45 @@ impl WakeScheduler for WindowsTaskScheduler {
         }
         Ok(removed)
     }
+
+    fn query_task_run_info(&self, task_name: &str) -> Option<ScheduledTaskRunInfo> {
+        if !task_name.starts_with(TASK_FOLDER) {
+            return None;
+        }
+        let output = system::no_window_command("schtasks")
+            .args(["/Query", "/TN", task_name, "/FO", "LIST", "/V"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = system::decode_windows_output(&output.stdout);
+        Some(parse_schtasks_verbose_info(&text))
+    }
+}
+
+pub fn parse_schtasks_verbose_info(text: &str) -> ScheduledTaskRunInfo {
+    let mut info = ScheduledTaskRunInfo::default();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Last Run Time:")
+            .or_else(|| trimmed.strip_prefix("上次运行时间:"))
+        {
+            info.last_run_time = Some(rest.trim().to_string());
+        } else if let Some(rest) = trimmed
+            .strip_prefix("Last Result:")
+            .or_else(|| trimmed.strip_prefix("上次结果:"))
+        {
+            info.last_task_result = Some(rest.trim().to_string());
+        } else if let Some(rest) = trimmed
+            .strip_prefix("Next Run Time:")
+            .or_else(|| trimmed.strip_prefix("下次运行时间:"))
+        {
+            info.next_run_time = Some(rest.trim().to_string());
+        }
+    }
+    info
 }
 
 fn xml_escape(input: &str) -> String {
@@ -263,6 +316,17 @@ impl WakeScheduler for FakeScheduler {
             .iter()
             .map(|(n, _)| n.clone())
             .collect())
+    }
+
+    fn query_task_run_info(&self, task_name: &str) -> Option<ScheduledTaskRunInfo> {
+        let list = self.tasks.lock().unwrap();
+        list.iter()
+            .find(|(n, _)| n == task_name)
+            .map(|(_, ts)| ScheduledTaskRunInfo {
+                last_run_time: Some("N/A".to_string()),
+                last_task_result: Some("0".to_string()),
+                next_run_time: Some(crate::models::format_local_time(*ts)),
+            })
     }
 }
 

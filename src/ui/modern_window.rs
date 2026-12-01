@@ -10,11 +10,14 @@
 //! 严守零业务侵入：只读取 `StatusSnapshot`，所有交互原样转发既有命令 ID。
 
 use crate::app_state::{
-    active_pending_resumes, has_retryable_resume, overall_status_badge, render_fingerprint,
-    short_time, EventLevel, UiEventTracker,
+    active_pending_resumes, format_temp_hold_remaining, has_retryable_resume, overall_status_badge,
+    render_fingerprint, short_hm, short_time, EventLevel, UiEventTracker,
 };
 use crate::commands::*;
-use crate::models::{format_local_time, AgentKind, QuotaWaitMode, StatusSnapshot, TrayColor};
+use crate::models::{
+    format_local_time, AgentKind, EffectivePowerState, QuotaWaitMode, ResumeStatus, StatusSnapshot,
+    TrayColor,
+};
 use crate::platform_win::{
     apply_dwm_window_style, autostart, get_window_dpi, wide, TrayIconSet, APP_ICON_64_RGBA,
 };
@@ -55,6 +58,7 @@ enum ButtonKind {
     RetryNow,
     ToggleWaitMode,
     OpenLog,
+    ClearLogs,
     CancelPending,
 }
 
@@ -223,7 +227,7 @@ impl ModernStatusWindow {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             810,
-            792,
+            824,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinstance,
@@ -238,7 +242,7 @@ impl ModernStatusWindow {
             0,
             0,
             (812.0 * scale).round() as i32,
-            (796.0 * scale).round() as i32,
+            (826.0 * scale).round() as i32,
             SWP_NOZORDER | SWP_NOACTIVATE | 0x0002,
         );
 
@@ -286,6 +290,26 @@ impl ModernStatusWindow {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
 
         Self { hwnd }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub unsafe fn notify_logs_cleared(&mut self) {
+        let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut ModernCtx;
+        if ptr.is_null() {
+            return;
+        }
+        let ctx = &mut *ptr;
+        ctx.tracker.clear_for_log_reset(crate::models::now());
+        ctx.feedback_text = Some((
+            "已清除历史日志（配置与任务状态已保留）".to_string(),
+            EventLevel::Success,
+        ));
+        if IsWindowVisible(self.hwnd) != 0 {
+            InvalidateRect(self.hwnd, std::ptr::null(), 0);
+        }
     }
 
     pub unsafe fn show_and_focus(&self) {
@@ -365,28 +389,11 @@ unsafe fn handle_button_click(hwnd: HWND, ctx: &mut ModernCtx, kind: ButtonKind,
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         ButtonKind::ManualHold => {
-            let canceling = ctx.snapshot.manual_hold_until.is_some();
-            ctx.set_feedback(
-                if canceling {
-                    "已取消临时保持唤醒"
-                } else {
-                    "已开启临时保持唤醒（1 小时）"
-                },
-                EventLevel::Info,
-            );
-            SendMessageW(ctx.tray_hwnd, WM_COMMAND, CMD_HOLD_1H, 0);
+            // 无论开启自定义小时数弹窗还是取消，均交由 tray_hwnd 统一执行并在生效后由快照回写事件日志
+            SendMessageW(ctx.tray_hwnd, WM_COMMAND, CMD_HOLD_CUSTOM, 0);
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         ButtonKind::ToggleAutoResume => {
-            let next = !ctx.snapshot.auto_resume_enabled;
-            ctx.set_feedback(
-                if next {
-                    "已启用额度恢复自动续跑"
-                } else {
-                    "已关闭额度恢复自动续跑"
-                },
-                EventLevel::Info,
-            );
             SendMessageW(ctx.tray_hwnd, WM_COMMAND, CMD_TOGGLE_AUTO_RESUME, 0);
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
@@ -396,23 +403,26 @@ unsafe fn handle_button_click(hwnd: HWND, ctx: &mut ModernCtx, kind: ButtonKind,
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 return;
             }
-            ctx.set_feedback("已触发待恢复任务立即尝试续跑", EventLevel::Success);
+            ctx.set_feedback("已触发待恢复任务立即执行 UIA 续跑", EventLevel::Success);
             SendMessageW(ctx.tray_hwnd, WM_COMMAND, CMD_RETRY_NOW, 0);
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         ButtonKind::ToggleWaitMode => {
-            let next_label = if ctx.snapshot.quota_wait_mode == QuotaWaitMode::EnergySaving {
-                "模式 B：可靠续跑模式（保持系统唤醒，允许息屏）"
-            } else {
-                "模式 A：节能模式（允许睡眠 + 定时唤醒）"
-            };
-            ctx.set_feedback(format!("已切换为 {next_label}"), EventLevel::Info);
+            // 严禁在 Windows 电源 API 返回前乐观提示成功：等待后台同步调用 API 后的真实快照反馈
+            ctx.feedback_text = Some((
+                "正在同步切换 Windows 电源策略...".to_string(),
+                EventLevel::Info,
+            ));
             SendMessageW(ctx.tray_hwnd, WM_COMMAND, CMD_TOGGLE_MODE_AB, 0);
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         ButtonKind::OpenLog => {
             ctx.set_feedback("正在打开日志文件 agent-awake.log", EventLevel::Info);
             SendMessageW(ctx.tray_hwnd, WM_COMMAND, CMD_OPEN_LOG, 0);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        ButtonKind::ClearLogs => {
+            SendMessageW(ctx.tray_hwnd, WM_COMMAND, CMD_CLEAR_LOGS, 0);
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         ButtonKind::CancelPending => {
@@ -691,41 +701,59 @@ fn draw_pill(
 
 fn select_hero_state(snap: &StatusSnapshot) -> (HeroVisualState, &'static str, &'static str) {
     if snap.power_paused {
-        (
+        return (
             HeroVisualState::Paused,
             "防睡眠保护已暂停",
             "已手动暂停防睡眠 · 系统按默认电源计划休眠",
-        )
-    } else if snap.tray_color == TrayColor::Red {
-        (
+        );
+    }
+    match snap.effective_power_state {
+        EffectivePowerState::PowerRequestFailed => (
             HeroVisualState::Error,
-            "检测或恢复存在异常",
-            "请查看下方诊断事件或日志文件排查原因",
-        )
-    } else if snap.manual_hold_until.is_some() {
-        (
+            "电源请求失败",
+            "Windows 电源 API 调用失败，请查看下方错误原因",
+        ),
+        EffectivePowerState::TemporaryKeepAwake => (
             HeroVisualState::TemporaryHold,
             "临时保持唤醒中",
-            "手动保活生效中 · 仅阻止系统自动睡眠，允许息屏与锁屏",
-        )
-    } else if snap.preventing_sleep {
-        (
+            "Windows 系统睡眠已禁止，显示器允许正常关闭。",
+        ),
+        EffectivePowerState::ManualKeepAwake => (
+            HeroVisualState::Active,
+            "保持唤醒 · 允许息屏",
+            "Windows 系统睡眠已禁止，显示器允许正常关闭。",
+        ),
+        EffectivePowerState::ResumeKeepAwake => (
+            HeroVisualState::Active,
+            "UIA 自动续跑中",
+            "正在执行 Windows 原生 UIA 自动续跑，暂时保持系统唤醒。",
+        ),
+        EffectivePowerState::TaskKeepAwake => (
             HeroVisualState::Active,
             "防睡眠保护生效中",
-            "AI 任务执行中 · 仅阻止系统自动睡眠，允许息屏与锁屏",
-        )
-    } else if snap.tray_color == TrayColor::Yellow {
-        (
-            HeroVisualState::RecoveryPending,
-            "额度暂停 · 等待自动恢复",
-            "当前允许按所选等待模式节能待机，额度恢复后自动继续",
-        )
-    } else {
-        (
-            HeroVisualState::Idle,
-            "空闲 · 允许系统睡眠",
-            "所有 AI 任务均已空闲 · 已恢复 Windows 原有睡眠策略",
-        )
+            "AI 任务执行中 · Windows 系统睡眠已禁止，显示器允许正常关闭。",
+        ),
+        EffectivePowerState::AutoIdle => {
+            if snap.tray_color == TrayColor::Red {
+                (
+                    HeroVisualState::Error,
+                    "检测或续跑需要关注",
+                    "请查看下方待恢复状态、诊断事件或日志文件",
+                )
+            } else if snap.tray_color == TrayColor::Yellow {
+                (
+                    HeroVisualState::RecoveryPending,
+                    "额度暂停 · 等待自动恢复",
+                    "当前允许系统节能睡眠，额度恢复后将唤醒并通过 UIA 自动继续",
+                )
+            } else {
+                (
+                    HeroVisualState::Idle,
+                    "空闲 · 允许系统睡眠",
+                    "所有 AI 任务均已空闲 · 已恢复 Windows 原有睡眠策略",
+                )
+            }
+        }
     }
 }
 
@@ -1143,17 +1171,19 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
         TextAlign::Center,
     );
     let (hold_val, hold_sub) = match snap.manual_hold_until {
-        Some(until) if until <= 0.0 => ("永久保持".to_string(), "手动保活中"),
-        Some(until) => {
-            let mins = ((until - snap.updated_at).max(0.0) / 60.0).ceil() as u64;
-            (format!("{mins} 分钟"), "剩余倒计时")
+        Some(until) if !until.is_finite() || until <= 0.0 => {
+            ("持续保持".to_string(), "手动取消前生效".to_string())
         }
-        None => ("未开启".to_string(), "按任务自动控制"),
+        Some(until) => (
+            format_temp_hold_remaining(&snap),
+            format!("预计 {} 结束", short_hm(until)),
+        ),
+        None => ("未开启".to_string(), "点击下方自定义".to_string()),
     };
     c.draw_text(
         &hold_val,
         RectF::new(t3.x + s(10.0), t3.y + s(34.0), t3.w - s(20.0), s(26.0)),
-        s(14.5),
+        s(13.5),
         true,
         if snap.manual_hold_until.is_some() {
             hero.tile_kpi_fg
@@ -1164,7 +1194,7 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
         TextAlign::Center,
     );
     c.draw_text(
-        hold_sub,
+        &hold_sub,
         RectF::new(t3.x + s(10.0), t3.y + s(68.0), t3.w - s(20.0), s(16.0)),
         s(10.5),
         false,
@@ -1181,11 +1211,15 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
     let agent_h = s(134.0);
     let half_w = (content_w - gap) * 0.5;
 
-    let codex_task_title = snap
+    let codex_task_title_owned = snap
         .tasks
         .iter()
         .find(|t| t.agent == AgentKind::Codex)
-        .map(|t| t.title.as_str());
+        .map(|t| match t.execution_mode {
+            Some(mode) => format!("[{}] {}", mode.badge_zh(), t.title),
+            None => t.title.clone(),
+        });
+    let codex_task_title = codex_task_title_owned.as_deref();
     let agy_task_title = snap
         .tasks
         .iter()
@@ -1222,7 +1256,7 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
     // =========================================================================
     // 4. 第三行：额度恢复与自动续跑玻璃卡片
     // =========================================================================
-    let resume_h = s(104.0);
+    let resume_h = s(134.0);
     let resume_rect = RectF::new(pad, y, content_w, resume_h);
     c.draw_glass_card(
         resume_rect,
@@ -1280,7 +1314,7 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
         });
     } else {
         c.draw_text(
-            "额度耗尽时保存必要上下文，恢复后自动安全续跑",
+            "Windows 原生 UIA · 2-10m Jitter · 唤醒保护 · 严格熔断",
             RectF::new(pad + s(190.0), y + s(9.0), content_w - s(206.0), s(20.0)),
             s(11.0),
             false,
@@ -1346,24 +1380,61 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
             TextAlign::Near,
             TextAlign::Center,
         );
-        draw_pill(
-            c,
-            r_left_x + s(122.0),
-            r_row1_y,
-            s(22.0),
+        let pending_pill = format!(
+            "{} · {}",
             first.client.display_zh(),
-            s(11.0),
-            true,
+            first.status.label_zh()
+        );
+        let is_err_pill = matches!(
+            first.status,
+            ResumeStatus::TargetNotFound
+                | ResumeStatus::TargetUnverified
+                | ResumeStatus::UiaUnsupported
+                | ResumeStatus::UiaTimeout
+                | ResumeStatus::ResumeFailed
+                | ResumeStatus::ManualIntervention
+        );
+        let is_running_pill = matches!(
+            first.status,
+            ResumeStatus::Running | ResumeStatus::VerifyGeneration
+        );
+        let pill_style = if is_err_pill {
+            BadgeStyle {
+                fg: pal.red,
+                bg: pal.red_bg,
+                border: pal.red_border,
+                dot: Some(pal.red),
+                pulse: None,
+            }
+        } else if is_running_pill {
+            BadgeStyle {
+                fg: pal.green,
+                bg: pal.green_bg,
+                border: pal.green_border,
+                dot: Some(pal.green),
+                pulse: Some(pulse),
+            }
+        } else {
             BadgeStyle {
                 fg: pal.yellow,
                 bg: pal.yellow_bg,
                 border: pal.yellow_border,
                 dot: Some(pal.yellow),
                 pulse: Some(pulse),
-            },
+            }
+        };
+        draw_pill(
+            c,
+            r_left_x + s(122.0),
+            r_row1_y,
+            s(22.0),
+            &pending_pill,
+            s(10.8),
+            true,
+            pill_style,
             s(8.0),
             s(3.0),
-            (r_mid_x - (r_left_x + s(128.0))).max(s(80.0)),
+            (r_mid_x - (r_left_x + s(128.0))).max(s(90.0)),
         );
     }
 
@@ -1444,9 +1515,9 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
         s(100.0),
     );
 
-    // Row 2 Right: 当前等待模式
+    // Row 2 Right: 睡眠等待策略（与 Codex 运行模式明确区分）
     c.draw_text(
-        "等待模式：",
+        "睡眠策略：",
         RectF::new(r_mid_x, r_row2_y, s(70.0), s(22.0)),
         s(12.0),
         false,
@@ -1472,6 +1543,53 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
         s(8.0),
         0.0,
         pad + content_w - s(16.0) - (r_mid_x + s(68.0)),
+    );
+
+    // Row 3: 统一单一运行模式（Desktop UIA 自动续跑，无 CLI，无 Fork）
+    let r_row3_y = y + s(101.0);
+    c.draw_text(
+        "运行模式：",
+        RectF::new(r_left_x, r_row3_y, s(82.0), s(24.0)),
+        s(12.0),
+        false,
+        pal.text_muted,
+        TextAlign::Near,
+        TextAlign::Center,
+    );
+    let mode_x = r_left_x + s(80.0);
+    let mode_w = draw_pill(
+        c,
+        mode_x,
+        r_row3_y,
+        s(23.0),
+        "Desktop UIA 自动续跑",
+        s(11.0),
+        true,
+        BadgeStyle {
+            fg: pal.tint_indigo_fg,
+            bg: pal.tint_indigo_bg,
+            border: pal.tint_indigo_border,
+            dot: Some(pal.tint_indigo_fg),
+            pulse: None,
+        },
+        s(10.0),
+        s(3.0),
+        s(186.0),
+    );
+    let note_x = mode_x + mode_w + s(10.0);
+    c.draw_text(
+        "通过 Windows 原生 UI Automation 操作原会话，不使用 CLI，不创建 Fork。",
+        RectF::new(
+            note_x,
+            r_row3_y,
+            (pad + content_w - s(16.0) - note_x).max(s(120.0)),
+            s(23.0),
+        ),
+        s(10.6),
+        false,
+        pal.text_muted,
+        TextAlign::Near,
+        TextAlign::Center,
     );
 
     y += resume_h + gap;
@@ -1641,7 +1759,7 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
         if hold_active {
             "取消临时保活"
         } else {
-            "临时保持 1 小时"
+            "自定义临时保持"
         },
         s(12.0),
         hold_active,
@@ -1670,9 +1788,9 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
         Some((pal.tint_indigo_border, 1.0)),
     );
     let mode_btn_label = if snap.quota_wait_mode == QuotaWaitMode::EnergySaving {
-        "切换等待模式（A）"
+        "切换睡眠策略（节能）"
     } else {
-        "切换等待模式（B）"
+        "切换睡眠策略（保活）"
     };
     draw_icon_label_centered(
         c,
@@ -1805,8 +1923,13 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
         enabled: retryable,
     });
 
-    // (6) 低强调描边按钮 2：打开日志文件
-    let log_rect = RectF::new(ax + col1_w + col2_w + b_gap_x * 2.0, row2_y, col3_w, row_h);
+    // (6) 日志操作区域并列按钮：打开日志 + 清除日志（带二次确认）
+    let log_slot_x = ax + col1_w + col2_w + b_gap_x * 2.0;
+    let log_split_gap = s(6.0);
+    let open_log_w = ((col3_w - log_split_gap) * 0.56).round();
+    let clear_log_w = (col3_w - log_split_gap - open_log_w).max(s(64.0));
+
+    let log_rect = RectF::new(log_slot_x, row2_y, open_log_w, row_h);
     let log_hover = ctx.hovered == Some(ButtonKind::OpenLog);
     let log_press = ctx.pressed == Some(ButtonKind::OpenLog);
     let log_bg = if log_press {
@@ -1821,16 +1944,45 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
         c,
         log_rect,
         VectorIcon::LogDoc,
-        "打开日志文件",
-        s(12.0),
+        "打开日志",
+        s(11.6),
         false,
         pal.text_secondary,
-        s(13.0),
-        s(6.0),
+        s(12.5),
+        s(5.0),
     );
     ctx.buttons.push(HitButton {
         kind: ButtonKind::OpenLog,
         rect: log_rect,
+        enabled: true,
+    });
+
+    let clear_rect = RectF::new(
+        log_slot_x + open_log_w + log_split_gap,
+        row2_y,
+        clear_log_w,
+        row_h,
+    );
+    let clear_hover = ctx.hovered == Some(ButtonKind::ClearLogs);
+    let clear_press = ctx.pressed == Some(ButtonKind::ClearLogs);
+    let (clr_bg, clr_border, clr_fg) = if clear_press || clear_hover {
+        (pal.red_bg, pal.red_border, pal.red)
+    } else {
+        (pal.outline_bg, pal.outline_border, pal.text_secondary)
+    };
+    c.draw_rounded_rect(clear_rect, br, Some(clr_bg), Some((clr_border, 1.0)));
+    c.draw_text(
+        "清除日志",
+        clear_rect,
+        s(11.6),
+        false,
+        clr_fg,
+        TextAlign::Center,
+        TextAlign::Center,
+    );
+    ctx.buttons.push(HitButton {
+        kind: ButtonKind::ClearLogs,
+        rect: clear_rect,
         enabled: true,
     });
 

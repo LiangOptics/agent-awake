@@ -1,8 +1,8 @@
 # Security & Privacy Pre-Release Audit (`SECURITY_REVIEW`)
 
-**Audit Date:** 2026-11-28  
-**Target Release:** `Agent Awake v0.1.0` (Windows x64)  
-**Scope:** Full source tree, scripts, tests, assets, Git history, third-party dependencies, and compiled Release binaries.
+**Audit Date:** 2026-12-01 (updated from 2026-11-28 baseline)  
+**Target Release:** `Agent Awake v0.2.1` (Windows x64)  
+**Scope:** Full source tree (including `src/uia/` and `src/ui/dialogs.rs`), scripts, tests, assets, Git history, third-party dependencies, and compiled Release binaries.
 
 ---
 

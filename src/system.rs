@@ -4,6 +4,7 @@
 
 use crate::signal::ProbeHealth;
 use std::collections::HashSet;
+use std::path::Path;
 use std::process::Command;
 
 #[cfg(windows)]
@@ -18,6 +19,14 @@ pub fn process_identity(pid: i32) -> Option<String> {
         return None;
     }
     imp::process_identity(pid)
+}
+
+/// 返回进程的可执行文件完整路径与本地启动时间字符串（若存活且可查询）。
+pub fn process_details(pid: i32) -> Option<(Option<String>, Option<String>, Option<String>)> {
+    if pid <= 0 {
+        return None;
+    }
+    imp::process_details(pid)
 }
 
 /// 返回 (parent_pid, 小写无后缀进程名)。
@@ -285,6 +294,332 @@ pub fn decode_windows_output(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// 对日志与持久化错误信息中的 OAuth Token、Cookie、API Key、密码等敏感凭据进行脱敏。
+pub fn redact_secrets(input: &str) -> String {
+    let mut out = input.to_string();
+    // 1. 脱敏 Bearer Token
+    out = redact_after_prefix(&out, "Bearer ");
+    out = redact_after_prefix(&out, "bearer ");
+    // 2. 脱敏 Cookie / Set-Cookie 整段值
+    out = redact_header_value(&out, "Cookie:");
+    out = redact_header_value(&out, "cookie:");
+    out = redact_header_value(&out, "Set-Cookie:");
+    out = redact_header_value(&out, "set-cookie:");
+    // 3. 脱敏常见 JSON/KV 敏感字段
+    for key in [
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "api_key",
+        "apikey",
+        "password",
+        "passwd",
+        "secret",
+        "authorization",
+    ] {
+        out = redact_kv_secret(&out, key);
+    }
+    // 4. 脱敏 sk- 开头密钥
+    out = redact_sk_tokens(&out);
+    out
+}
+
+fn redact_after_prefix(input: &str, prefix: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(prefix) {
+        result.push_str(&rest[..idx + prefix.len()]);
+        let after = &rest[idx + prefix.len()..];
+        let tok_len = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}' | ')'))
+            .unwrap_or(after.len());
+        if tok_len > 0 {
+            result.push_str("[REDACTED]");
+        }
+        rest = &after[tok_len..];
+    }
+    result.push_str(rest);
+    result
+}
+
+fn redact_header_value(input: &str, header: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(header) {
+        result.push_str(&rest[..idx + header.len()]);
+        let after = &rest[idx + header.len()..];
+        let end = after.find(['\r', '\n']).unwrap_or(after.len());
+        result.push_str(" [REDACTED]");
+        rest = &after[end..];
+    }
+    result.push_str(rest);
+    result
+}
+
+fn redact_kv_secret(input: &str, key: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut result = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find(key) {
+        let idx = pos + rel;
+        let after_key = idx + key.len();
+        let tail = &input[after_key..];
+        let trimmed = tail.trim_start_matches(['"', '\'', ' ']);
+        let sep_offset = tail.len() - trimmed.len();
+        if trimmed.starts_with(':') || trimmed.starts_with('=') {
+            let val_start_in_tail = sep_offset + 1;
+            let after_sep = &tail[val_start_in_tail..];
+            let ws_len = after_sep.len() - after_sep.trim_start().len();
+            let val_part = &after_sep[ws_len..];
+            let (quote_prefix, val_body) = if let Some(b) = val_part.strip_prefix('"') {
+                ("\"", b)
+            } else if let Some(b) = val_part.strip_prefix('\'') {
+                ("'", b)
+            } else {
+                ("", val_part)
+            };
+            let val_len = if !quote_prefix.is_empty() {
+                val_body.find(quote_prefix).unwrap_or(val_body.len())
+            } else {
+                val_body
+                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '&' | '}' | ')'))
+                    .unwrap_or(val_body.len())
+            };
+            let prefix_end = after_key + val_start_in_tail + ws_len + quote_prefix.len();
+            result.push_str(&input[pos..prefix_end]);
+            result.push_str("[REDACTED]");
+            pos = prefix_end + val_len;
+        } else {
+            result.push_str(&input[pos..after_key]);
+            pos = after_key;
+        }
+    }
+    result.push_str(&input[pos..]);
+    result
+}
+
+fn redact_sk_tokens(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("sk-") {
+        let prev_ok = idx == 0
+            || !rest[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after = &rest[idx..];
+        let tok_len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+            .unwrap_or(after.len());
+        if prev_ok && tok_len >= 16 {
+            result.push_str(&rest[..idx]);
+            result.push_str("sk-[REDACTED]");
+            rest = &after[tok_len..];
+        } else {
+            result.push_str(&rest[..idx + 3]);
+            rest = &rest[idx + 3..];
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+/// 进程级/跨进程 Windows 命名互斥锁守卫（防止多个计划任务或调度器并发执行同一续跑任务）。
+pub struct NamedMutexGuard {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(not(windows))]
+    _dummy: (),
+}
+
+#[cfg(windows)]
+unsafe impl Send for NamedMutexGuard {}
+
+impl NamedMutexGuard {
+    /// 尝试获取命名互斥锁（`timeout_ms = 0` 表示立即非阻塞尝试）。
+    pub fn try_acquire(name: &str, timeout_ms: u32) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+            use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+            let safe: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '\\') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let wide: Vec<u16> = safe.encode_utf16().chain([0]).collect();
+            unsafe {
+                let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+                if handle.is_null() {
+                    return None;
+                }
+                let wait = WaitForSingleObject(handle, timeout_ms);
+                if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                    Some(Self { handle })
+                } else {
+                    CloseHandle(handle);
+                    None
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (name, timeout_ms);
+            Some(Self { _dummy: () })
+        }
+    }
+}
+
+impl Drop for NamedMutexGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::ReleaseMutex;
+            ReleaseMutex(self.handle);
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+/// 操作系统级写入锁三态探测结果（无法可靠判断时返回 `Unknown`，绝不误报已释放或已占用）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OsLockStatus {
+    /// 已通过 OS `LockFileEx` 非破坏性探测明确确认未加锁。
+    #[default]
+    Unlocked,
+    /// 已通过 OS `LockFileEx` / 共享冲突明确确认被其他进程持有独占锁。
+    Locked,
+    /// 探测遭遇权限/IO 异常或无法可靠判定真实锁持有状态 -> 对应 `LOCK_STATUS_UNKNOWN`。
+    Unknown,
+}
+
+impl OsLockStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unlocked => "UNLOCKED",
+            Self::Locked => "LOCKED",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+}
+
+/// 持有某 Thread 写入锁的进程归属信息（含可执行路径与进程启动时间，防止 PID 复用误认）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterLockHolder {
+    pub pid: i32,
+    pub process_name: String,
+    pub executable_path: Option<String>,
+    pub start_time: Option<String>,
+    pub identity: Option<String>,
+    pub is_codex_process: bool,
+}
+
+/// `.codex/thread-writer-locks/<thread_id>.lock` 的真实 OS 锁探测结果（绝不仅仅判断文件是否存在或 PID 是否存在）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriterLockInspection {
+    /// 被探测的锁文件绝对路径。
+    pub lock_path: Option<String>,
+    /// 锁文件是否存在于磁盘（仅供日志诊断，不作为是否加锁依据）。
+    pub lock_file_exists: bool,
+    /// 三态 OS 锁探测结果：`Unlocked` / `Locked` / `Unknown`。
+    pub os_lock_status: OsLockStatus,
+    /// 便捷布尔标志（仅当 `os_lock_status == OsLockStatus::Locked` 时为 `true`）。
+    pub is_locked: bool,
+    /// 通过 Windows Restart Manager (`rstrtmgr.dll`) 识别到的真实锁持有进程列表（已校验 PID 存活及可执行路径）。
+    pub holders: Vec<WriterLockHolder>,
+    /// 探测过程诊断信息。
+    pub detail: Option<String>,
+}
+
+impl WriterLockInspection {
+    pub fn primary_holder(&self) -> Option<&WriterLockHolder> {
+        self.holders
+            .iter()
+            .find(|h| h.is_codex_process)
+            .or_else(|| self.holders.first())
+    }
+
+    pub fn primary_holder_pid(&self) -> Option<i32> {
+        self.primary_holder().map(|h| h.pid)
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        self.os_lock_status == OsLockStatus::Unknown
+    }
+}
+
+/// 非破坏性检测 Codex Thread 的真实 OS 写入锁持有状态及持有者 PID。
+/// - 绝不删除、截断或抢占任何 `.lock` 文件；
+/// - 若磁盘上存在残留 `.lock` 文件但 OS 未加锁且无活跃持有进程，明确返回 `OsLockStatus::Unlocked`；
+/// - 若 OS 锁探测出现不可判定的异常，返回 `OsLockStatus::Unknown`（绝不误报已释放或已占用）。
+pub fn inspect_thread_writer_lock(lock_path: &Path) -> WriterLockInspection {
+    let path_str = lock_path.to_string_lossy().into_owned();
+    if !lock_path.exists() {
+        return WriterLockInspection {
+            lock_path: Some(path_str),
+            lock_file_exists: false,
+            os_lock_status: OsLockStatus::Unlocked,
+            is_locked: false,
+            holders: Vec::new(),
+            detail: None,
+        };
+    }
+
+    #[cfg(windows)]
+    {
+        imp::inspect_file_lock_windows(lock_path)
+    }
+    #[cfg(not(windows))]
+    {
+        WriterLockInspection {
+            lock_path: Some(path_str),
+            lock_file_exists: true,
+            os_lock_status: OsLockStatus::Unknown,
+            is_locked: false,
+            holders: Vec::new(),
+            detail: Some("非 Windows 平台跳过 LockFileEx 探测".to_string()),
+        }
+    }
+}
+
+/// 轻量级唤醒后网络就绪检查（仅查本机 OS 路由表，不向 OpenAI 接口发包，避免高频外网探测）。
+pub fn is_network_route_ready() -> bool {
+    // UDP connect 仅执行本地内核路由决策，不会产生任何网络数据包；无默认路由或网卡未就绪时会立即返回错误。
+    let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+        return false;
+    };
+    sock.connect("1.1.1.1:443").is_ok() || sock.connect("8.8.8.8:443").is_ok()
+}
+
+/// 检查唤醒后的系统时间是否处于合理范围（防 CMOS/休眠恢复瞬间时钟倒退或异常跳变）。
+pub fn is_system_clock_sane(now_ts: f64, last_seen_ts: Option<f64>) -> bool {
+    if !now_ts.is_finite() || now_ts < 1_700_000_000.0 {
+        return false;
+    }
+    if let Some(prev) = last_seen_ts {
+        // 允许小幅 NTP 回拨（<= 60s），若出现大幅倒退（> 300s）视为时钟异常未稳定
+        if now_ts + 300.0 < prev {
+            return false;
+        }
+    }
+    true
+}
+
+/// 列出当前正在运行的 `codex` 相关进程 PID（用于唤醒后状态核查与防重复检查）。
+pub fn find_codex_process_pids() -> Vec<i32> {
+    list_processes()
+        .into_iter()
+        .filter(|(_, _, name)| name == "codex")
+        .map(|(pid, _, _)| pid)
+        .collect()
+}
+
 /// 一次性运行只读电源能力诊断（`powercfg /a`, `/waketimers`, `/lastwake`, `/requests`）。
 pub fn run_power_diagnostics() -> String {
     let mut out = String::new();
@@ -465,6 +800,12 @@ mod imp {
     };
 
     pub fn process_identity(pid: i32) -> Option<String> {
+        process_details(pid).and_then(|(ident, _, _)| ident)
+    }
+
+    /// 返回 `(creation_fingerprint, executable_path, local_start_time_label)`；进程不存在或已退出返回 `None`。
+    pub fn process_details(pid: i32) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
             if handle.is_null() {
@@ -472,6 +813,10 @@ mod imp {
             }
             let mut code = 0u32;
             let running = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE as u32;
+            if !running {
+                CloseHandle(handle);
+                return None;
+            }
             let zero = FILETIME {
                 dwLowDateTime: 0,
                 dwHighDateTime: 0,
@@ -479,13 +824,32 @@ mod imp {
             let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
             let timed =
                 GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0;
+            let (ident, start_label) = if timed {
+                let raw =
+                    (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+                // Windows FILETIME 以 1601-01-01 为起点，单位 100ns；与 Unix epoch (1970-01-01) 相差 11644473600 秒
+                const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+                let label = raw.checked_sub(WINDOWS_TO_UNIX_EPOCH_100NS).map(|ticks| {
+                    let secs = (ticks / 10_000_000) as f64;
+                    crate::models::format_local_time(secs)
+                });
+                (Some(raw.to_string()), label)
+            } else {
+                (None, None)
+            };
+
+            let mut path_buf = vec![0u16; 1024];
+            let mut size = path_buf.len() as u32;
+            let exe_path =
+                if QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &mut size) != 0
+                    && size > 0
+                {
+                    Some(String::from_utf16_lossy(&path_buf[..size as usize]))
+                } else {
+                    None
+                };
             CloseHandle(handle);
-            (running && timed).then(|| {
-                format!(
-                    "{}",
-                    (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)
-                )
-            })
+            Some((ident, exe_path, start_label))
         }
     }
 
@@ -525,11 +889,292 @@ mod imp {
             .find(|(p, _, _)| *p == pid)
             .map(|(_, ppid, name)| (ppid, name))
     }
+
+    /// 通过 `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY)` + 动态加载 `rstrtmgr.dll`
+    /// 非破坏性地探测文件是否被其他进程真实锁定及持有者 PID。
+    pub fn inspect_file_lock_windows(path: &std::path::Path) -> super::WriterLockInspection {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::OnceLock;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, GENERIC_READ,
+            GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, LockFileEx, UnlockFileEx, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+            OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        let holders = query_restart_manager_holders(path);
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+
+        let (os_lock_status, detail) = unsafe {
+            let h = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if h == INVALID_HANDLE_VALUE {
+                let err = GetLastError();
+                if err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION {
+                    (
+                        super::OsLockStatus::Locked,
+                        Some(format!("文件共享/独占锁冲突 (win32={err})")),
+                    )
+                } else {
+                    (
+                        super::OsLockStatus::Unknown,
+                        Some(format!(
+                            "CreateFileW 探测锁文件返回非锁冲突异常 (win32={err})，标记 LOCK_STATUS_UNKNOWN"
+                        )),
+                    )
+                }
+            } else {
+                let mut ov: OVERLAPPED = std::mem::zeroed();
+                let acquired = LockFileEx(
+                    h,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut ov,
+                );
+                let result = if acquired != 0 {
+                    // 成功获取说明无人持有 OS 字节独占锁，立刻释放并关闭句柄，绝不删除文件
+                    let mut uov: OVERLAPPED = std::mem::zeroed();
+                    UnlockFileEx(h, 0, 1, 0, &mut uov);
+                    let codex_handle_holder = holders.iter().any(|h| h.is_codex_process);
+                    if codex_handle_holder {
+                        (
+                            super::OsLockStatus::Unknown,
+                            Some("LockFileEx 未命中但 Restart Manager 检测到活跃 Codex 进程仍持有句柄，标记 LOCK_STATUS_UNKNOWN".to_string()),
+                        )
+                    } else {
+                        (super::OsLockStatus::Unlocked, None)
+                    }
+                } else {
+                    let err = GetLastError();
+                    if err == ERROR_LOCK_VIOLATION || err == ERROR_SHARING_VIOLATION {
+                        (
+                            super::OsLockStatus::Locked,
+                            Some(format!(
+                                "LockFileEx 检测到 OS 独占写锁已被持有 (win32={err})"
+                            )),
+                        )
+                    } else {
+                        (
+                            super::OsLockStatus::Unknown,
+                            Some(format!(
+                                "LockFileEx 返回未知错误 (win32={err})，标记 LOCK_STATUS_UNKNOWN"
+                            )),
+                        )
+                    }
+                };
+                CloseHandle(h);
+                result
+            }
+        };
+
+        return super::WriterLockInspection {
+            lock_path: Some(path.to_string_lossy().into_owned()),
+            lock_file_exists: true,
+            os_lock_status,
+            is_locked: os_lock_status == super::OsLockStatus::Locked,
+            holders,
+            detail,
+        };
+
+        // ---- 动态加载 rstrtmgr.dll 查询真实锁持有进程 ----
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RmUniqueProcess {
+            dw_process_id: u32,
+            process_start_time_low: u32,
+            process_start_time_high: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RmProcessInfo {
+            process: RmUniqueProcess,
+            str_app_name: [u16; 256],
+            str_service_short_name: [u16; 64],
+            application_type: i32,
+            app_status: u32,
+            ts_session_id: u32,
+            b_restartable: i32,
+        }
+
+        type FnRmStartSession = unsafe extern "system" fn(*mut u32, u32, *mut u16) -> u32;
+        type FnRmEndSession = unsafe extern "system" fn(u32) -> u32;
+        type FnRmRegisterResources = unsafe extern "system" fn(
+            u32,
+            u32,
+            *const *const u16,
+            u32,
+            *const c_void,
+            u32,
+            *const *const u16,
+        ) -> u32;
+        type FnRmGetList =
+            unsafe extern "system" fn(u32, *mut u32, *mut u32, *mut RmProcessInfo, *mut u32) -> u32;
+
+        struct RmApi {
+            start: FnRmStartSession,
+            end: FnRmEndSession,
+            register: FnRmRegisterResources,
+            get_list: FnRmGetList,
+        }
+        unsafe impl Send for RmApi {}
+        unsafe impl Sync for RmApi {}
+
+        static RM_API: OnceLock<Option<RmApi>> = OnceLock::new();
+
+        fn load_rm_api() -> Option<&'static RmApi> {
+            RM_API
+                .get_or_init(|| unsafe {
+                    let lib: Vec<u16> = "rstrtmgr.dll".encode_utf16().chain([0]).collect();
+                    let module = LoadLibraryW(lib.as_ptr());
+                    if module.is_null() {
+                        return None;
+                    }
+                    macro_rules! sym {
+                        ($s:literal, $t:ty) => {{
+                            let ptr = GetProcAddress(module, concat!($s, "\0").as_ptr())?;
+                            #[allow(clippy::missing_transmute_annotations)]
+                            std::mem::transmute::<_, $t>(ptr)
+                        }};
+                    }
+                    Some(RmApi {
+                        start: sym!("RmStartSession", FnRmStartSession),
+                        end: sym!("RmEndSession", FnRmEndSession),
+                        register: sym!("RmRegisterResources", FnRmRegisterResources),
+                        get_list: sym!("RmGetList", FnRmGetList),
+                    })
+                })
+                .as_ref()
+        }
+
+        fn query_restart_manager_holders(path: &std::path::Path) -> Vec<super::WriterLockHolder> {
+            let Some(api) = load_rm_api() else {
+                return Vec::new();
+            };
+            let mut session: u32 = 0;
+            let mut key: [u16; 64] = [0; 64];
+            let res = unsafe { (api.start)(&mut session, 0, key.as_mut_ptr()) };
+            if res != 0 {
+                return Vec::new();
+            }
+
+            let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            let ptrs = [wide_path.as_ptr()];
+            let reg_res = unsafe {
+                (api.register)(
+                    session,
+                    1,
+                    ptrs.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+
+            let mut holders = Vec::new();
+            if reg_res == 0 {
+                let mut needed: u32 = 0;
+                let mut count: u32 = 0;
+                let mut reason: u32 = 0;
+                let first = unsafe {
+                    (api.get_list)(
+                        session,
+                        &mut needed,
+                        &mut count,
+                        std::ptr::null_mut(),
+                        &mut reason,
+                    )
+                };
+                // ERROR_MORE_DATA == 234
+                if (first == 234 || first == 0) && needed > 0 {
+                    let mut buf: Vec<RmProcessInfo> =
+                        vec![unsafe { std::mem::zeroed() }; needed as usize];
+                    count = needed;
+                    let second = unsafe {
+                        (api.get_list)(
+                            session,
+                            &mut needed,
+                            &mut count,
+                            buf.as_mut_ptr(),
+                            &mut reason,
+                        )
+                    };
+                    if second == 0 {
+                        let my_pid = std::process::id() as i32;
+                        for info in buf.into_iter().take(count as usize) {
+                            let pid = info.process.dw_process_id as i32;
+                            if pid <= 0 || pid == my_pid {
+                                continue;
+                            }
+                            // 仅纳入当前确实存活的进程，同时读取可执行路径与启动时间指纹（防 PID 复用误认）
+                            let Some((identity, executable_path, start_time)) =
+                                super::process_details(pid)
+                            else {
+                                continue;
+                            };
+                            let len = info
+                                .str_app_name
+                                .iter()
+                                .position(|c| *c == 0)
+                                .unwrap_or(info.str_app_name.len());
+                            let app_name = String::from_utf16_lossy(&info.str_app_name[..len]);
+                            let proc_name = super::parent_and_name(pid)
+                                .map(|(_, n)| n)
+                                .unwrap_or_else(|| app_name.to_ascii_lowercase());
+                            let exe_lower = executable_path
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            let is_codex = proc_name.contains("codex")
+                                || app_name.to_ascii_lowercase().contains("codex")
+                                || exe_lower.contains("codex");
+                            holders.push(super::WriterLockHolder {
+                                pid,
+                                process_name: if proc_name.is_empty() {
+                                    app_name
+                                } else {
+                                    proc_name
+                                },
+                                executable_path,
+                                start_time,
+                                identity,
+                                is_codex_process: is_codex,
+                            });
+                        }
+                    }
+                }
+            }
+
+            unsafe {
+                (api.end)(session);
+            }
+            holders
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod imp {
     pub fn process_identity(_pid: i32) -> Option<String> {
+        None
+    }
+    pub fn process_details(_pid: i32) -> Option<(Option<String>, Option<String>, Option<String>)> {
         None
     }
     pub fn list_processes() -> Vec<(i32, i32, String)> {

@@ -43,8 +43,9 @@ Agent Awake 不是普通的“常亮防休眠 / 晃鼠标”工具：
 
 - **双端精准任务识别**：融合官方生命周期 Hooks、Codex 结构化会话日志（`~/.codex/sessions/**/*.jsonl`）、Antigravity 只读状态库（`conversation_summaries.db` + `-wal`，直连 Windows 内置 `winsqlite3.dll`）、进程创建时间指纹（防 PID 复用）及可选 stdio MCP 租约。
 - **统一 Windows 电源仲裁**：基于原生 `PowerCreateRequest` / `PowerSetRequest` / `PowerClearRequest`，一个 Agent 结束绝不会误解除另一个正在运行 Agent 的唤醒保护。
-- **额度耗尽自动续跑**：识别额度耗尽与重置时间，持久化最小必要上下文（不存任何凭据），按模式 A（节能定时唤醒）或模式 B（可靠保活等待）自动重试，且绝不绕过沙箱与审批策略。
-- **现代 Windows 11 原生界面与托盘**：纯 Rust Win32 + DWM + GDI+ 现代卡片 UI（约 1.1 MB、后台托盘常驻约 13 MB、空闲 CPU 0%），支持深/浅色一键切换与 `--legacy-ui` 经典界面回退。
+- **额度耗尽原生 UIA 桌面自动续跑**：识别额度耗尽与重置时间，持久化最小必要上下文（不存任何凭据），内置 2–10 分钟随机 Jitter、30–60 秒唤醒静置期、24 小时自动唤醒保护阈值、401/403/429 熔断与有限网络退避；通过独立 COM 线程上的原生 Windows UI Automation（UIA）精准核验目标窗口与会话，不强杀桌面端、不触碰 writer lock、不盲点屏幕坐标，动作后 5–30 秒内核实进入生成态。
+- **自定义临时保持唤醒（1–24 小时）与安全清除日志**：支持原生弹窗设置 1–24 小时临时保持唤醒（仍允许息屏与锁屏），带实时倒计时、跨重启绝对到期持久化及到期自动还原原睡眠策略；支持带二次确认的一键清除历史与轮转日志，完整保留配置与任务状态。
+- **现代 Windows 11 原生界面与托盘**：纯 Rust Win32 + DWM + GDI+ 现代卡片 UI（约 1.2 MB、后台托盘常驻约 13 MB、空闲 CPU 0%），支持深/浅色一键切换、主界面/托盘睡眠策略即时同步与 `--legacy-ui` 经典界面回退。
 - **纯本地低权限与零遥测**：不依赖 Electron / WebView2 / Python / Node.js，不监听任何网络端口，零遥测上传，Named Pipe 按当前用户 SID 严格权限隔离。
 
 ---
@@ -85,25 +86,25 @@ Google Antigravity（Hooks + 状态库 + MCP）──┘     (30s 结束复核 /
 
 | 客户端 | 任务识别与智能防睡眠 | 额度恢复自动续跑 | 说明 |
 |---|---|---|---|
-| **OpenAI Codex Desktop** | 支持（Hooks + 共享会话日志） | 支持（`codex exec resume`） | 与 Codex CLI 共享 `~/.codex/sessions` 与 `state_5.sqlite` |
-| **OpenAI Codex CLI** | 支持（Hooks + 会话日志） | 支持（`codex exec resume`） | 自动附加 `--skip-git-repo-check` 兼容非 Git 目录；绝不绕过审批/沙箱 |
-| **Google Antigravity CLI (`agy`)** | 支持（Hooks + 本地状态库） | 支持（`agy --conversation <id> --print`） | 绝不传递 `--dangerously-skip-permissions` |
-| **Google Antigravity Desktop** | 支持（Hooks + `conversation_summaries.db` + `-wal`） | **仅保留记录并弹窗通知（`ManualOnly`）** | Desktop 会话暂无官方无头继续接口，本程序如实标记，绝不用模拟键鼠点击冒充自动续跑 |
+| **OpenAI Codex Desktop** | 支持（Hooks + 共享会话日志） | 支持（**Windows 原生 UIA**） | 多重核验窗口与目标会话，优先点击明确 `Continue` 按钮或在空输入框安全续跑，5–30 秒内核实进入生成态；绝不强杀桌面端或删除 writer lock |
+| **OpenAI Codex CLI** | 支持（Hooks + 会话日志） | 任务检测与防睡眠 | v0.2.1 统一采用桌面原生 UIA 自动续跑，不再调用无人值守 CLI 或自动 Fork |
+| **Google Antigravity Desktop** | 支持（Hooks + `conversation_summaries.db` + `-wal`） | 支持（**Windows 原生 UIA**） | 通过原生 UIA 控件树核验目标会话并安全继续；若系统处于锁屏态则自动进入 `WAITING_FOR_UNLOCK` 等待解锁，绝不绕过锁屏 |
+| **Google Antigravity CLI (`agy`)** | 支持（Hooks + 本地状态库） | 任务检测与防睡眠 | 绝不传递 `--dangerously-skip-permissions` |
 
 ---
 
 ## 下载与安装
 
-### 方式 A：Windows x64 便携版（v0.1.0 推荐）
+### 方式 A：Windows x64 便携版（v0.2.1 推荐）
 
-1. 前往 [GitHub Releases](../../releases) 下载 `Agent-Awake-v0.1.0-windows-x64-portable.zip` 与 `SHA256SUMS.txt`。
+1. 前往 [GitHub Releases](../../releases) 下载 `Agent-Awake-v0.2.1-windows-x64-portable.zip` 与 `SHA256SUMS.txt`。
 2. 在 PowerShell 校验 SHA-256：
    ```powershell
-   Get-FileHash .\Agent-Awake-v0.1.0-windows-x64-portable.zip -Algorithm SHA256
+   Get-FileHash .\Agent-Awake-v0.2.1-windows-x64-portable.zip -Algorithm SHA256
    ```
 3. 解压后直接双击运行 `agent-awake-app.exe` 即可。
 
-> **SmartScreen 提示说明：** 首个开源版本未购买商业代码签名证书，Windows 首次运行时可能提示“未知发布者”。您可核对 `SHA256SUMS.txt` 或直接从源码自行编译。
+> **SmartScreen 提示说明：** 开源发布版本未购买商业代码签名证书，Windows 首次运行时可能提示“未知发布者”。您可核对 `SHA256SUMS.txt` 或直接从源码自行编译。
 
 ### 方式 B：使用自带脚本安装至当前用户目录
 
@@ -161,15 +162,17 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ## 日常使用与常用命令
 
 - **左键托盘图标**：打开或还原状态窗口（点击关闭仅隐藏至托盘，不中断后台守护）。
-- **右键托盘图标**：暂停/恢复防睡眠、临时保持 1 小时、开关自动续跑、取消/立即重试待恢复任务、切换模式 A/B、开关自启动、查看日志或彻底退出。
+- **右键托盘图标**：暂停/恢复防睡眠、自定义临时保持唤醒（1–24 小时）、开关自动续跑、取消/立即重试待恢复任务、切换模式 A/B、开关自启动、查看日志、安全清除日志或彻底退出。
 - **回退经典界面**：运行 `agent-awake-app.exe --legacy-ui` 即可随时切换回经典 Win32 状态窗口。
 
 ```powershell
 agent-awake status [--json]
 agent-awake hooks status|install|repair|uninstall [--agent codex|antigravity|all]
 agent-awake pause on|off
-agent-awake hold <分钟数|forever|off>
+agent-awake hold <1-24>h|<分钟数>|off
 agent-awake resume list|cancel|retry|enable|disable|mode energy|reliable
+agent-awake uia-audit [--json]
+agent-awake logs path|clear --yes
 agent-awake autostart status|enable|disable
 agent-awake scheduler list|clear
 agent-awake diag

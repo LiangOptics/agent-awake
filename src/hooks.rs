@@ -531,10 +531,12 @@ pub fn parse_hook_payload(
                 event_time: Some(now()),
                 quota_reset_at: None,
                 reset_time_source: None,
+                quota_window_kind: None,
                 error_message,
                 fully_idle: None,
                 model: val.get("model").and_then(Value::as_str).map(String::from),
                 client_kind: Some(ResumeClientKind::Codex),
+                execution_mode: None,
             })
         }
         HookClient::Antigravity => {
@@ -621,6 +623,7 @@ pub fn parse_hook_payload(
                 event_time: Some(now()),
                 quota_reset_at: None,
                 reset_time_source: None,
+                quota_window_kind: None,
                 error_message: error_msg,
                 fully_idle,
                 model: val
@@ -628,6 +631,7 @@ pub fn parse_hook_payload(
                     .and_then(Value::as_str)
                     .map(String::from),
                 client_kind: Some(client_kind),
+                execution_mode: None,
             })
         }
     }

@@ -9,12 +9,14 @@ use crate::models::QuotaWaitMode;
 pub enum UiAction {
     TogglePauseGuard,
     SetManualHold(Option<f64>),
+    SetTempHoldHours(u32),
     ToggleAutoResume,
     CancelPendingResumes,
     RetryResumeNow,
     SetQuotaWaitMode(QuotaWaitMode),
     ToggleAutostart,
     OpenLogFile,
+    ClearLogs,
     PowerResumed,
     Exit,
 }
@@ -36,7 +38,7 @@ pub enum ToastLevel {
 
 /// 统一的托盘/窗口共享命令 ID（新旧 UI 与系统托盘共用同一语义）。
 pub const CMD_OPEN_STATUS: usize = 1001;
-pub const CMD_HOLD_1H: usize = 1002;
+pub const CMD_HOLD_CUSTOM: usize = 1002;
 pub const CMD_HOLD_CANCEL: usize = 1003;
 pub const CMD_TOGGLE_PAUSE: usize = 1004;
 pub const CMD_TOGGLE_AUTO_RESUME: usize = 1005;
@@ -48,6 +50,7 @@ pub const CMD_TOGGLE_AUTOSTART: usize = 1010;
 pub const CMD_OPEN_LOG: usize = 1011;
 pub const CMD_EXIT: usize = 1012;
 pub const CMD_TOGGLE_MODE_AB: usize = 1013;
+pub const CMD_CLEAR_LOGS: usize = 1017;
 
 /// 安全打开日志文件（确保目录和文件存在，避免记事本报错）。
 pub fn open_log_file_in_notepad() {

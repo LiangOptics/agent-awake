@@ -5,7 +5,7 @@
 use crate::models::*;
 use crate::registry::is_quota_error_message;
 use crate::system;
-use chrono::{NaiveDateTime, TimeZone};
+use chrono::{NaiveDateTime, NaiveTime, TimeZone};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -22,6 +22,16 @@ pub struct CodexThreadMeta {
     pub model: Option<String>,
     pub thread_source: Option<String>,
     pub updated_at: i64,
+    /// `threads.source`（例如 `"vscode"` / `"exec"` / `"cli"`）。
+    pub source: Option<String>,
+    /// `threads.originator`（例如 `"Codex Desktop"` / `"codex_exec"`）。
+    pub originator: Option<String>,
+}
+
+impl CodexThreadMeta {
+    pub fn execution_mode(&self) -> CodexExecutionMode {
+        CodexExecutionMode::infer_from_metadata(self.source.as_deref(), self.originator.as_deref())
+    }
 }
 
 /// 单个 Rollout JSONL 文件的增量读取游标。
@@ -31,6 +41,8 @@ struct RolloutCursor {
     session_id: Option<String>,
     cwd: Option<String>,
     model: Option<String>,
+    source: Option<String>,
+    originator: Option<String>,
     is_internal_guardian: bool,
     last_primary_resets_at: Option<f64>,
     last_primary_used_pct: Option<f64>,
@@ -38,6 +50,12 @@ struct RolloutCursor {
     last_secondary_used_pct: Option<f64>,
     last_active_turn_id: Option<String>,
     initialized: bool,
+}
+
+impl RolloutCursor {
+    fn execution_mode(&self) -> CodexExecutionMode {
+        CodexExecutionMode::infer_from_metadata(self.source.as_deref(), self.originator.as_deref())
+    }
 }
 
 /// 增量跟踪近期 Codex rollout 日志，识别 `task_started` / `task_complete` / `turn_aborted` / `usage_limit_exceeded`。
@@ -142,10 +160,12 @@ impl CodexRolloutMonitor {
                                 event_time: Some(now()),
                                 quota_reset_at: None,
                                 reset_time_source: None,
+                                quota_window_kind: None,
                                 error_message: None,
                                 fully_idle: None,
                                 model: cursor.model.clone(),
                                 client_kind: Some(ResumeClientKind::Codex),
+                                execution_mode: Some(cursor.execution_mode()),
                             });
                         }
                     }
@@ -232,6 +252,16 @@ fn update_cursor_meta(cursor: &mut RolloutCursor, val: &Value) {
             if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
                 if !cwd.is_empty() {
                     cursor.cwd = Some(strip_verbatim_prefix(cwd));
+                }
+            }
+            if let Some(src) = payload.get("source").and_then(Value::as_str) {
+                if !src.is_empty() {
+                    cursor.source = Some(src.to_string());
+                }
+            }
+            if let Some(orig) = payload.get("originator").and_then(Value::as_str) {
+                if !orig.is_empty() {
+                    cursor.originator = Some(orig.to_string());
                 }
             }
             if payload.get("source").and_then(Value::as_str) == Some("guardian_review")
@@ -329,10 +359,12 @@ fn process_rollout_value(cursor: &mut RolloutCursor, val: &Value) -> Option<Agen
                 event_time: Some(ts),
                 quota_reset_at: None,
                 reset_time_source: None,
+                quota_window_kind: None,
                 error_message: None,
                 fully_idle: None,
                 model: cursor.model.clone(),
                 client_kind: Some(ResumeClientKind::Codex),
+                execution_mode: Some(cursor.execution_mode()),
             });
         }
         return None;
@@ -363,10 +395,12 @@ fn process_rollout_value(cursor: &mut RolloutCursor, val: &Value) -> Option<Agen
                 event_time: Some(ts),
                 quota_reset_at: None,
                 reset_time_source: None,
+                quota_window_kind: None,
                 error_message: None,
                 fully_idle: None,
                 model: cursor.model.clone(),
                 client_kind: Some(ResumeClientKind::Codex),
+                execution_mode: Some(cursor.execution_mode()),
             })
         }
         "turn_aborted" => {
@@ -388,10 +422,12 @@ fn process_rollout_value(cursor: &mut RolloutCursor, val: &Value) -> Option<Agen
                 event_time: Some(ts),
                 quota_reset_at: None,
                 reset_time_source: None,
+                quota_window_kind: None,
                 error_message: None,
                 fully_idle: None,
                 model: cursor.model.clone(),
                 client_kind: Some(ResumeClientKind::Codex),
+                execution_mode: Some(cursor.execution_mode()),
             })
         }
         "task_complete" => {
@@ -408,10 +444,10 @@ fn process_rollout_value(cursor: &mut RolloutCursor, val: &Value) -> Option<Agen
             let is_quota = codex_err_info == "usage_limit_exceeded"
                 || err_msg.as_deref().is_some_and(is_quota_error_message);
 
-            let (quota_reset_at, reset_source) = if is_quota {
+            let (quota_reset_at, reset_source, window_kind) = if is_quota {
                 resolve_codex_reset_time(cursor, err_msg.as_deref(), ts)
             } else {
-                (None, None)
+                (None, None, QuotaWindowKind::Unknown)
             };
 
             Some(AgentEventPayload {
@@ -432,10 +468,12 @@ fn process_rollout_value(cursor: &mut RolloutCursor, val: &Value) -> Option<Agen
                 event_time: Some(ts),
                 quota_reset_at,
                 reset_time_source: reset_source,
+                quota_window_kind: is_quota.then_some(window_kind),
                 error_message: err_msg,
                 fully_idle: None,
                 model: cursor.model.clone(),
                 client_kind: Some(ResumeClientKind::Codex),
+                execution_mode: Some(cursor.execution_mode()),
             })
         }
         "token_count" if cursor.last_active_turn_id.is_some() => Some(AgentEventPayload {
@@ -452,10 +490,12 @@ fn process_rollout_value(cursor: &mut RolloutCursor, val: &Value) -> Option<Agen
             event_time: Some(ts),
             quota_reset_at: None,
             reset_time_source: None,
+            quota_window_kind: None,
             error_message: None,
             fully_idle: None,
             model: cursor.model.clone(),
             client_kind: Some(ResumeClientKind::Codex),
+            execution_mode: Some(cursor.execution_mode()),
         }),
         _ => None,
     }
@@ -465,47 +505,158 @@ fn resolve_codex_reset_time(
     cursor: &RolloutCursor,
     err_msg: Option<&str>,
     now_ts: f64,
-) -> (Option<f64>, Option<ResetTimeSource>) {
-    // 1. 优先从错误信息中精确解析 "try again at Nov 28th, 2026 2:05 AM."（该文案直接标明本次触发限制的窗口）
-    if let Some(msg) = err_msg {
-        if let Some(parsed) = parse_codex_try_again_time(msg) {
-            if parsed > now_ts - 60.0 {
-                return (Some(parsed), Some(ResetTimeSource::ErrorMessageParsed));
-            }
+) -> (Option<f64>, Option<ResetTimeSource>, QuotaWindowKind) {
+    let primary_exhausted = cursor.last_primary_used_pct.is_some_and(|p| p >= 99.0);
+    let secondary_exhausted = cursor.last_secondary_used_pct.is_some_and(|p| p >= 99.0);
+    let pri_reset = cursor.last_primary_resets_at.filter(|&t| t > now_ts);
+    let sec_reset = cursor.last_secondary_resets_at.filter(|&t| t > now_ts);
+    let parsed_reset = err_msg
+        .and_then(|m| parse_codex_try_again_time_at(m, now_ts))
+        .filter(|&t| t > now_ts - 60.0);
+
+    // 1. 两种额度均耗尽：必须等待较晚（通常是每周）的重置时间，绝不反复尝试 5 小时续跑
+    if primary_exhausted && secondary_exhausted {
+        let later = match (pri_reset, sec_reset, parsed_reset) {
+            (Some(a), Some(b), Some(c)) => Some(a.max(b).max(c)),
+            (Some(a), Some(b), None) => Some(a.max(b)),
+            (None, Some(b), Some(c)) => Some(b.max(c)),
+            (None, Some(b), None) => Some(b),
+            (Some(a), None, Some(c)) => Some(a.max(c)),
+            (Some(a), None, None) => Some(a),
+            (None, None, Some(c)) => Some(c),
+            (None, None, None) => None,
+        };
+        let src = if sec_reset.is_some() {
+            ResetTimeSource::RateLimitTimestamp
+        } else if parsed_reset.is_some() {
+            ResetTimeSource::ErrorMessageParsed
+        } else {
+            ResetTimeSource::ConfiguredFallback
+        };
+        return (later, Some(src), QuotaWindowKind::Both);
+    }
+
+    // 2. 明确每周额度耗尽：等待每周重置时间，绝不回落到 5 小时窗口
+    if secondary_exhausted {
+        let reset = match (sec_reset, parsed_reset) {
+            (Some(s), Some(p)) => Some(s.max(p)),
+            (Some(s), None) => Some(s),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
+        };
+        let src = if sec_reset.is_some() {
+            ResetTimeSource::RateLimitTimestamp
+        } else if parsed_reset.is_some() {
+            ResetTimeSource::ErrorMessageParsed
+        } else {
+            ResetTimeSource::ConfiguredFallback
+        };
+        return (reset, Some(src), QuotaWindowKind::Weekly);
+    }
+
+    // 3. 明确 5 小时额度耗尽或错误信息给出精确恢复时间（含 "try again at 8:58 AM." 与含日期格式）
+    if let Some(parsed) = parsed_reset {
+        let kind = if primary_exhausted {
+            QuotaWindowKind::FiveHour
+        } else if parsed - now_ts > 12.0 * 3600.0 {
+            QuotaWindowKind::Weekly
+        } else {
+            QuotaWindowKind::FiveHour
+        };
+        return (
+            Some(parsed),
+            Some(ResetTimeSource::ErrorMessageParsed),
+            kind,
+        );
+    }
+
+    if primary_exhausted {
+        if let Some(pri) = pri_reset {
+            return (
+                Some(pri),
+                Some(ResetTimeSource::RateLimitTimestamp),
+                QuotaWindowKind::FiveHour,
+            );
         }
     }
-    // 2. 次选 token_count 中的 rate_limits.primary / secondary 重置时间戳
-    if cursor.last_secondary_used_pct.is_some_and(|p| p >= 99.0) {
-        if let Some(sec) = cursor.last_secondary_resets_at.filter(|&t| t > now_ts) {
-            return (Some(sec), Some(ResetTimeSource::RateLimitTimestamp));
-        }
+
+    if let Some(pri) = pri_reset {
+        return (
+            Some(pri),
+            Some(ResetTimeSource::RateLimitTimestamp),
+            QuotaWindowKind::FiveHour,
+        );
     }
-    if let Some(pri) = cursor.last_primary_resets_at.filter(|&t| t > now_ts) {
-        return (Some(pri), Some(ResetTimeSource::RateLimitTimestamp));
+    if let Some(sec) = sec_reset {
+        return (
+            Some(sec),
+            Some(ResetTimeSource::RateLimitTimestamp),
+            QuotaWindowKind::Weekly,
+        );
     }
-    if let Some(sec) = cursor.last_secondary_resets_at.filter(|&t| t > now_ts) {
-        return (Some(sec), Some(ResetTimeSource::RateLimitTimestamp));
-    }
-    (None, Some(ResetTimeSource::ConfiguredFallback))
+
+    let kind = if err_msg.is_some_and(|m| {
+        let l = m.to_ascii_lowercase();
+        l.contains("weekly") || l.contains("7 day") || l.contains("week")
+    }) {
+        QuotaWindowKind::Weekly
+    } else if err_msg.is_some_and(|m| {
+        let l = m.to_ascii_lowercase();
+        l.contains("model") || l.contains("feature") || l.contains("unsupported")
+    }) {
+        QuotaWindowKind::Other
+    } else {
+        QuotaWindowKind::Unknown
+    };
+    (None, Some(ResetTimeSource::ConfiguredFallback), kind)
 }
 
-/// 解析 Codex 额度错误文案中的恢复时间，例如：
-/// `... try again at Nov 28th, 2026 2:05 AM.`
+/// 解析 Codex 额度错误文案中的恢复时间，兼容：
+/// - `... try again at Nov 28th, 2026 2:05 AM.`
+/// - `... try again at 8:58 AM.`（仅时间，基于当前本地日期推算，若已过去则顺延至次日）
 pub fn parse_codex_try_again_time(message: &str) -> Option<f64> {
+    parse_codex_try_again_time_at(message, now())
+}
+
+pub fn parse_codex_try_again_time_at(message: &str, reference_now: f64) -> Option<f64> {
     let idx = message.to_ascii_lowercase().find("try again at ")?;
     let tail = message[idx + "try again at ".len()..]
         .trim()
         .trim_end_matches('.');
     // 去掉英文序数词后缀 (1st / 2nd / 3rd / 28th)
     let cleaned = strip_ordinal_suffix(tail);
-    let naive = NaiveDateTime::parse_from_str(&cleaned, "%b %d, %Y %I:%M %p")
+    if let Ok(naive) = NaiveDateTime::parse_from_str(&cleaned, "%b %d, %Y %I:%M %p")
         .or_else(|_| NaiveDateTime::parse_from_str(&cleaned, "%B %d, %Y %I:%M %p"))
-        .ok()?;
-    let local_dt = chrono::Local
-        .from_local_datetime(&naive)
-        .earliest()
-        .or_else(|| chrono::Local.from_local_datetime(&naive).latest())?;
-    Some(local_dt.timestamp() as f64)
+    {
+        let local_dt = chrono::Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .or_else(|| chrono::Local.from_local_datetime(&naive).latest())?;
+        return Some(local_dt.timestamp() as f64);
+    }
+    // 仅含时刻格式：例如 "8:58 AM" / "3:52 PM" / "08:58"
+    if let Ok(time_only) = NaiveTime::parse_from_str(&cleaned, "%I:%M %p")
+        .or_else(|_| NaiveTime::parse_from_str(&cleaned, "%H:%M"))
+    {
+        let ref_utc = chrono::DateTime::from_timestamp(reference_now.floor() as i64, 0)?;
+        let ref_local = ref_utc.with_timezone(&chrono::Local);
+        let mut candidate_date = ref_local.date_naive();
+        let make_ts = |d: chrono::NaiveDate| -> Option<f64> {
+            let ndt = d.and_time(time_only);
+            let ldt = chrono::Local
+                .from_local_datetime(&ndt)
+                .earliest()
+                .or_else(|| chrono::Local.from_local_datetime(&ndt).latest())?;
+            Some(ldt.timestamp() as f64)
+        };
+        let mut ts = make_ts(candidate_date)?;
+        if ts < reference_now - 300.0 {
+            candidate_date = candidate_date.succ_opt()?;
+            ts = make_ts(candidate_date)?;
+        }
+        return Some(ts);
+    }
+    None
 }
 
 fn strip_ordinal_suffix(input: &str) -> String {
@@ -545,7 +696,7 @@ pub fn read_thread_meta(codex_home: &Path, session_id: &str) -> Option<CodexThre
         }
         let db = codex_home.join("state_5.sqlite");
         let sql = format!(
-            "SELECT id, cwd, sandbox_policy, approval_mode, model, thread_source, updated_at \
+            "SELECT id, cwd, sandbox_policy, approval_mode, model, thread_source, updated_at, source, originator \
              FROM threads WHERE id = '{session_id}' LIMIT 1;"
         );
         let rows = system::winsqlite::query_rows(&db, &sql).ok()?;
@@ -562,6 +713,8 @@ pub fn read_thread_meta(codex_home: &Path, session_id: &str) -> Option<CodexThre
                 .and_then(|v| v.as_deref())
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0),
+            source: row.get(7).and_then(|v| v.clone()),
+            originator: row.get(8).and_then(|v| v.clone()),
         })
     }
     #[cfg(not(windows))]
@@ -588,18 +741,247 @@ impl CodexQuotaProbe {
         primary_ok && secondary_ok
     }
 
+    pub fn exhausted_window_kind(&self) -> QuotaWindowKind {
+        let pri = self.primary_used_percent.is_some_and(|p| p >= 99.5);
+        let sec = self.secondary_used_percent.is_some_and(|p| p >= 99.5);
+        match (pri, sec) {
+            (true, true) => QuotaWindowKind::Both,
+            (false, true) => QuotaWindowKind::Weekly,
+            (true, false) => QuotaWindowKind::FiveHour,
+            (false, false) => QuotaWindowKind::Unknown,
+        }
+    }
+
+    /// 若每周额度已耗尽（无论 5 小时是否耗尽），必须等待每周重置时间（取较晚者），绝不反复尝试 5 小时窗口。
     pub fn next_reset_at(&self, now_ts: f64) -> Option<f64> {
-        if self.secondary_used_percent.is_some_and(|p| p >= 99.5) {
-            if let Some(t) = self.secondary_resets_at.filter(|&t| t > now_ts) {
-                return Some(t);
+        let pri_ex = self.primary_used_percent.is_some_and(|p| p >= 99.5);
+        let sec_ex = self.secondary_used_percent.is_some_and(|p| p >= 99.5);
+        let pri = self.primary_resets_at.filter(|&t| t > now_ts);
+        let sec = self.secondary_resets_at.filter(|&t| t > now_ts);
+        match (pri_ex, sec_ex) {
+            (true, true) => match (pri, sec) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (None, Some(b)) => Some(b),
+                (Some(a), None) => Some(a),
+                (None, None) => None,
+            },
+            (false, true) => sec,
+            (true, false) => pri,
+            (false, false) => None,
+        }
+    }
+}
+
+/// Codex Thread 写入锁路径（`~/.codex/thread-writer-locks/<session_id>.lock`）。
+pub fn thread_writer_lock_path(codex_home: &Path, session_id: &str) -> PathBuf {
+    codex_home
+        .join("thread-writer-locks")
+        .join(format!("{session_id}.lock"))
+}
+
+/// 检查指定 Codex Thread 的真实 OS 写入锁持有状态与持有进程归属。
+pub fn inspect_codex_thread_lock(
+    codex_home: &Path,
+    session_id: &str,
+) -> system::WriterLockInspection {
+    let lock_path = thread_writer_lock_path(codex_home, session_id);
+    system::inspect_thread_writer_lock(&lock_path)
+}
+
+/// 检查本机是否存在官方 App Server 控制 socket（Codex Desktop 默认使用私有 stdio，不会暴露此 socket）。
+/// 绝不猜测内部协议，仅用于判断是否具备官方可复用通道。
+pub fn detect_official_app_server_socket(codex_home: &Path) -> Option<PathBuf> {
+    let sock = codex_home
+        .join("app-server-control")
+        .join("app-server-control.sock");
+    sock.exists().then_some(sock)
+}
+
+/// 探测本机 `codex.exe --version` 输出（用于持久化审计与事件解析兼容性核查）。
+pub fn detect_codex_cli_version(bin: &Path) -> Option<String> {
+    let out = system::no_window_command(&bin.to_string_lossy())
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = system::decode_windows_output(&out.stdout)
+        .trim()
+        .to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// 恢复前对原 Thread 的安全/幂等状态核查结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThreadPreflightStatus {
+    /// 原会话存在且未完成、无待审批、未自行恢复 -> 可进入恢复流程。
+    ReadyToResume { completed_steps: Vec<String> },
+    /// 原会话已从 state_5.sqlite 和 rollout 中消失。
+    ThreadNotFound,
+    /// 在中断时间之后该会话已正常完成（`task_complete` 且无错误），绝不重复执行。
+    AlreadyCompleted,
+    /// 原客户端已自行继续执行该会话。
+    AlreadyActiveOrResumed,
+    /// 原会话存在待人工审批的操作，必须挂起等待人工批准。
+    PendingApproval(String),
+}
+
+/// 恢复前检查 `~/.codex/state_5.sqlite` 与对应 rollout JSONL：
+/// 确认 Thread 存在、未在中断后自行完成、无未决人工审批、未由原客户端自行恢复。
+pub fn inspect_thread_preflight(
+    codex_home: &Path,
+    session_id: &str,
+    interrupted_at: f64,
+) -> ThreadPreflightStatus {
+    let meta = read_thread_meta(codex_home, session_id);
+    let rollout_path = find_rollout_file_for_session(codex_home, session_id);
+
+    if meta.is_none() && rollout_path.is_none() {
+        // 若 state_5.sqlite 文件本身存在却查无此 thread 且无 rollout，则认定 Thread 不存在
+        if codex_home.join("state_5.sqlite").is_file() {
+            return ThreadPreflightStatus::ThreadNotFound;
+        }
+    }
+
+    let mut completed_steps = Vec::new();
+    let mut saw_completed_after_interrupt = false;
+    let mut saw_active_after_interrupt = false;
+    let mut pending_approval_detail: Option<String> = None;
+
+    if let Some(path) = rollout_path {
+        if let Ok(file) = File::open(&path) {
+            let reader = BufReader::new(file);
+            for line in reader.lines().map_while(Result::ok) {
+                let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let ts = val
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(parse_rfc3339)
+                    .unwrap_or(0.0);
+                let top_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                let payload = val.get("payload").and_then(Value::as_object);
+
+                // 记录近期已执行工具作为检查点摘要
+                if top_type == "response_item" {
+                    if let Some(p) = payload {
+                        let pt = p.get("type").and_then(Value::as_str).unwrap_or("");
+                        if matches!(pt, "custom_tool_call" | "function_call") {
+                            if let Some(name) = p.get("name").and_then(Value::as_str) {
+                                if completed_steps.len() < 12 {
+                                    completed_steps.push(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if ts <= interrupted_at + 1.0 {
+                    continue;
+                }
+
+                if top_type == "event_msg" {
+                    if let Some(p) = payload {
+                        match p.get("type").and_then(Value::as_str) {
+                            Some("task_started") => {
+                                saw_active_after_interrupt = true;
+                                pending_approval_detail = None;
+                            }
+                            Some("task_complete") => {
+                                let err_obj = p.get("error").and_then(Value::as_object);
+                                let err_msg = err_obj
+                                    .and_then(|e| e.get("message"))
+                                    .and_then(Value::as_str);
+                                let err_info = err_obj
+                                    .and_then(|e| e.get("codex_error_info"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if err_obj.is_none() || (err_info.is_empty() && err_msg.is_none()) {
+                                    saw_completed_after_interrupt = true;
+                                    saw_active_after_interrupt = false;
+                                    pending_approval_detail = None;
+                                } else {
+                                    saw_active_after_interrupt = false;
+                                }
+                            }
+                            Some("turn_aborted") => {
+                                saw_active_after_interrupt = false;
+                                pending_approval_detail = None;
+                            }
+                            Some(
+                                "approval_requested"
+                                | "exec_approval_request"
+                                | "patch_approval_request"
+                                | "waiting_approval",
+                            ) => {
+                                let detail = p
+                                    .get("reason")
+                                    .or_else(|| p.get("command"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("存在等待人工审批的高风险操作")
+                                    .to_string();
+                                pending_approval_detail = Some(detail);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
-        if self.primary_used_percent.is_some_and(|p| p >= 99.5) {
-            if let Some(t) = self.primary_resets_at.filter(|&t| t > now_ts) {
-                return Some(t);
+    }
+
+    if let Some(detail) = pending_approval_detail {
+        return ThreadPreflightStatus::PendingApproval(detail);
+    }
+    if saw_completed_after_interrupt {
+        return ThreadPreflightStatus::AlreadyCompleted;
+    }
+    if saw_active_after_interrupt {
+        return ThreadPreflightStatus::AlreadyActiveOrResumed;
+    }
+    if let Some(m) = meta {
+        if (m.updated_at as f64) > interrupted_at + 15.0 {
+            return ThreadPreflightStatus::AlreadyActiveOrResumed;
+        }
+    }
+    ThreadPreflightStatus::ReadyToResume { completed_steps }
+}
+
+fn find_rollout_file_for_session(codex_home: &Path, session_id: &str) -> Option<PathBuf> {
+    let sessions_dir = codex_home.join("sessions");
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+    let mut found = None;
+    find_rollout_recursive(&sessions_dir, session_id, &mut found);
+    found
+}
+
+fn find_rollout_recursive(dir: &Path, session_id: &str, out: &mut Option<PathBuf>) {
+    if out.is_some() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.is_some() {
+            return;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            find_rollout_recursive(&path, session_id, out);
+        } else if path.extension().is_some_and(|e| e == "jsonl") {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                if name.contains(session_id) {
+                    *out = Some(path);
+                    return;
+                }
             }
         }
-        None
     }
 }
 
@@ -635,6 +1017,8 @@ pub fn query_codex_quota_readonly(codex_home: &Path) -> Result<CodexQuotaProbe, 
             "=https",
             "--max-time",
             "15",
+            "-w",
+            "\n__HTTP_STATUS__:%{http_code}",
             "-K",
             "-",
             "https://chatgpt.com/backend-api/wham/usage",
@@ -651,10 +1035,26 @@ pub fn query_codex_quota_readonly(codex_home: &Path) -> Result<CodexQuotaProbe, 
     }
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
     if !output.status.success() {
-        return Err("查询 ChatGPT 额度接口失败".to_string());
+        return Err("查询 ChatGPT 额度接口网络失败".to_string());
     }
-    let body: Value =
-        serde_json::from_slice(&output.stdout).map_err(|_| "额度响应非 JSON".to_string())?;
+    let raw_out = String::from_utf8_lossy(&output.stdout);
+    let (json_part, http_code) = match raw_out.rsplit_once("\n__HTTP_STATUS__:") {
+        Some((body_s, code_s)) => (body_s, code_s.trim().parse::<u16>().unwrap_or(0)),
+        None => (raw_out.as_ref(), 200),
+    };
+    if http_code == 401 {
+        return Err("HTTP 401 Unauthorized: Codex 登录态已过期".to_string());
+    }
+    if http_code == 403 {
+        return Err("HTTP 403 Forbidden: Codex 账户权限受限".to_string());
+    }
+    if http_code == 429 {
+        return Err("HTTP 429 Too Many Requests: 额度接口限流".to_string());
+    }
+    if !(200..300).contains(&http_code) && http_code != 0 {
+        return Err(format!("HTTP {http_code}: 查询 ChatGPT 额度接口异常"));
+    }
+    let body: Value = serde_json::from_str(json_part).map_err(|_| "额度响应非 JSON".to_string())?;
     let rl = body.get("rate_limit").ok_or("响应缺少 rate_limit 字段")?;
     Ok(CodexQuotaProbe {
         primary_used_percent: rl

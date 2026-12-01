@@ -1,9 +1,9 @@
 //! Windows 平台层：开机自启动、专属高清应用/托盘图标、系统托盘菜单、原生通知与 DWM 窗口主题属性。
 //! 本模块保持原有托盘、通知、自启动与电源唤醒广播行为 100% 不变。
 
-use crate::app_state::active_pending_resumes;
+use crate::app_state::{active_pending_resumes, format_temp_hold_remaining, has_retryable_resume};
 use crate::commands::*;
-use crate::models::{QuotaWaitMode, ResumeStatus, StatusSnapshot, TrayColor};
+use crate::models::{EffectivePowerState, QuotaWaitMode, StatusSnapshot, TrayColor};
 use std::path::Path;
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
@@ -392,17 +392,30 @@ pub unsafe fn show_tray_context_menu(tray_hwnd: HWND, snap: &StatusSnapshot) {
     };
 
     let has_pending = !active_pending_resumes(snap).is_empty();
-    let can_retry = snap
-        .pending_resumes
-        .iter()
-        .any(|r| r.can_auto_resume && (r.status.is_pending() || r.status == ResumeStatus::Failed));
+    let can_retry = has_retryable_resume(snap);
 
+    let state_header = match snap.effective_power_state {
+        EffectivePowerState::PowerRequestFailed => format!(
+            "当前电源状态：电源请求失败（{}）",
+            snap.power_request_error.as_deref().unwrap_or("未知错误")
+        ),
+        _ => format!("当前电源状态：{}", snap.effective_power_state.label_zh()),
+    };
+    add_item(0, &state_header, MF_STRING | MF_GRAYED);
     add_item(CMD_OPEN_STATUS, "查看状态窗口", MF_STRING);
     add_sep();
     if snap.manual_hold_until.is_some() {
-        add_item(CMD_HOLD_CANCEL, "取消临时保持唤醒", MF_STRING | MF_CHECKED);
+        let lbl = format!(
+            "取消临时保持唤醒（剩余 {}）",
+            format_temp_hold_remaining(snap)
+        );
+        add_item(CMD_HOLD_CANCEL, &lbl, MF_STRING | MF_CHECKED);
     } else {
-        add_item(CMD_HOLD_1H, "临时保持唤醒（1 小时）", MF_STRING);
+        add_item(
+            CMD_HOLD_CUSTOM,
+            "临时保持唤醒（自定义小时数）...",
+            MF_STRING,
+        );
     }
     add_item(
         CMD_TOGGLE_PAUSE,
@@ -412,7 +425,7 @@ pub unsafe fn show_tray_context_menu(tray_hwnd: HWND, snap: &StatusSnapshot) {
     add_sep();
     add_item(
         CMD_TOGGLE_AUTO_RESUME,
-        "启用额度恢复自动续跑",
+        "启用 Desktop UIA 自动续跑",
         MF_STRING
             | if snap.auto_resume_enabled {
                 MF_CHECKED
@@ -421,19 +434,24 @@ pub unsafe fn show_tray_context_menu(tray_hwnd: HWND, snap: &StatusSnapshot) {
             },
     );
     add_item(
+        0,
+        "运行模式：Desktop UIA 自动续跑（无 CLI / 无 Fork）",
+        MF_STRING | MF_GRAYED,
+    );
+    add_item(
         CMD_CANCEL_PENDING,
         "取消待恢复任务",
         MF_STRING | if has_pending { 0 } else { MF_GRAYED },
     );
     add_item(
         CMD_RETRY_NOW,
-        "立即尝试恢复任务",
+        "立即尝试 UIA 恢复",
         MF_STRING | if can_retry { 0 } else { MF_GRAYED },
     );
     add_sep();
     add_item(
         CMD_MODE_ENERGY,
-        "等待模式 A：节能模式（允许睡眠+定时唤醒）",
+        "睡眠策略：节能睡眠（允许睡眠 + 定时唤醒）",
         MF_STRING
             | if snap.quota_wait_mode == QuotaWaitMode::EnergySaving {
                 MF_CHECKED
@@ -443,7 +461,7 @@ pub unsafe fn show_tray_context_menu(tray_hwnd: HWND, snap: &StatusSnapshot) {
     );
     add_item(
         CMD_MODE_RELIABLE,
-        "等待模式 B：可靠续跑（保持系统唤醒，允许息屏）",
+        "睡眠策略：保持唤醒（不休眠，允许息屏）",
         MF_STRING
             | if snap.quota_wait_mode == QuotaWaitMode::ReliableResume {
                 MF_CHECKED
@@ -462,7 +480,8 @@ pub unsafe fn show_tray_context_menu(tray_hwnd: HWND, snap: &StatusSnapshot) {
                 0
             },
     );
-    add_item(CMD_OPEN_LOG, "查看日志", MF_STRING);
+    add_item(CMD_OPEN_LOG, "打开日志文件", MF_STRING);
+    add_item(CMD_CLEAR_LOGS, "清除日志...", MF_STRING);
     add_sep();
     add_item(CMD_EXIT, "退出 Agent Awake", MF_STRING);
 

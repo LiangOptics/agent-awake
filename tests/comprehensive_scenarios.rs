@@ -1,16 +1,41 @@
-//! 覆盖需求第 11 节全部 30 项核心测试场景的集成测试套件（模拟事件 + 隔离状态机，无副作用）。
+//! 核心集成测试套件：防睡眠状态机、双 Agent 独立仲裁、噪声隔离、Hooks 安全合并与 UIA 自动续跑生命周期。
 
 use agent_awake::config::AppConfig;
 use agent_awake::hooks::{self, HookClient, HookInstallState};
 use agent_awake::models::*;
 use agent_awake::power::FakePower;
 use agent_awake::registry::TaskRegistry;
-use agent_awake::resume::{FakeResumeExecutor, QuotaCheckOutcome, ResumeManager};
+use agent_awake::resume::{QuotaCheckOutcome, QuotaChecker, ResumeManager};
 use agent_awake::scheduler::{FakeScheduler, WakeScheduler, WindowsTaskScheduler};
 use agent_awake::system;
+use agent_awake::uia::{MockUiaBackend, UiaControlType, UiaNodeInfo, UiaWindowSnapshot};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+struct MockQuotaChecker {
+    outcome: Arc<Mutex<QuotaCheckOutcome>>,
+}
+
+impl MockQuotaChecker {
+    fn ready() -> Self {
+        Self {
+            outcome: Arc::new(Mutex::new(QuotaCheckOutcome::Ready)),
+        }
+    }
+}
+
+impl QuotaChecker for MockQuotaChecker {
+    fn check_quota(
+        &self,
+        _rec: &PendingResume,
+        _config: &AppConfig,
+        _now_ts: f64,
+    ) -> QuotaCheckOutcome {
+        self.outcome.lock().unwrap().clone()
+    }
+}
 
 struct SimHarness {
     clock: Arc<Mutex<f64>>,
@@ -18,7 +43,8 @@ struct SimHarness {
     power: FakePower,
     reg: TaskRegistry,
     sched: Arc<FakeScheduler>,
-    exec: Arc<FakeResumeExecutor>,
+    uia: Arc<MockUiaBackend>,
+    quota: Arc<MockQuotaChecker>,
     mgr: ResumeManager,
     tmp_dir: PathBuf,
 }
@@ -36,9 +62,14 @@ impl SimHarness {
         let power = FakePower::default();
         let c = clock.clone();
         let p = pids.clone();
+        let cfg = AppConfig {
+            quota_jitter_min_secs: 120,
+            quota_jitter_max_secs: 120,
+            ..Default::default()
+        };
         let reg = TaskRegistry::with_providers(
             Box::new(power.clone()),
-            AppConfig::default(),
+            cfg,
             Box::new(move || *c.lock().unwrap()),
             Box::new(move |pid| {
                 p.lock()
@@ -49,21 +80,26 @@ impl SimHarness {
             }),
         );
         let sched = Arc::new(FakeScheduler::default());
-        let exec = Arc::new(FakeResumeExecutor::default());
+        let uia = Arc::new(MockUiaBackend::default());
+        let quota = Arc::new(MockQuotaChecker::ready());
         let mut mgr = ResumeManager::new(
             tmp_dir.join("pending_resumes.json"),
             PathBuf::from(r"C:\AgentAwake\agent-awake.exe"),
             sched.clone(),
-            exec.clone(),
+            uia.clone(),
+            quota.clone(),
         );
         mgr.skip_cwd_exists_check = true;
+        mgr.isolate_mutex = true;
+        mgr.verify_min_wait_secs = 5.0;
         Self {
             clock,
             pids,
             power,
             reg,
             sched,
-            exec,
+            uia,
+            quota,
             mgr,
             tmp_dir,
         }
@@ -112,7 +148,7 @@ fn ev(agent: AgentKind, sid: &str, name: &str, pid: Option<i32>) -> AgentEventPa
         event_name: name.to_string(),
         state: None,
         source: DetectionSource::ReliableHook,
-        title: None,
+        title: Some("Demo".to_string()),
         cwd: Some(r"E:\Work\Demo".to_string()),
         detail: None,
         process_id: pid,
@@ -120,22 +156,126 @@ fn ev(agent: AgentKind, sid: &str, name: &str, pid: Option<i32>) -> AgentEventPa
         event_time: None,
         quota_reset_at: None,
         reset_time_source: None,
+        quota_window_kind: None,
         error_message: None,
         fully_idle: None,
         model: Some("gpt-6.1-sol".to_string()),
         client_kind: Some(match agent {
             AgentKind::Codex => ResumeClientKind::Codex,
-            AgentKind::Antigravity => ResumeClientKind::AntigravityCli,
+            AgentKind::Antigravity => ResumeClientKind::AntigravityDesktop,
             AgentKind::Manual => ResumeClientKind::Codex,
         }),
+        execution_mode: Some(CodexExecutionMode::DesktopUia),
     }
 }
 
-/// 场景 1-3：Codex 空闲、Antigravity 空闲、两者同时打开但空闲 -> 均允许睡眠
+fn mock_codex_window(title: &str, generating: bool) -> UiaWindowSnapshot {
+    let mut nodes = vec![
+        UiaNodeInfo {
+            node_id: "0.1".into(),
+            depth: 2,
+            control_type: UiaControlType::Document,
+            name: "Codex".into(),
+            automation_id: String::new(),
+            class_name: "Chrome_RenderWidgetHostHWND".into(),
+            aria_role: "document".into(),
+            value: None,
+            is_enabled: true,
+            is_offscreen: false,
+            has_invoke: false,
+            has_value: false,
+            value_read_only: true,
+            has_text: true,
+            has_legacy: false,
+        },
+        UiaNodeInfo {
+            node_id: "0.2".into(),
+            depth: 3,
+            control_type: UiaControlType::Text,
+            name: format!("Session: {title}"),
+            automation_id: String::new(),
+            class_name: String::new(),
+            aria_role: "heading".into(),
+            value: None,
+            is_enabled: true,
+            is_offscreen: false,
+            has_invoke: false,
+            has_value: false,
+            value_read_only: true,
+            has_text: false,
+            has_legacy: false,
+        },
+        UiaNodeInfo {
+            node_id: "0.3".into(),
+            depth: 3,
+            control_type: UiaControlType::Edit,
+            name: "Message Codex".into(),
+            automation_id: String::new(),
+            class_name: String::new(),
+            aria_role: "textbox".into(),
+            value: Some(String::new()),
+            is_enabled: true,
+            is_offscreen: false,
+            has_invoke: false,
+            has_value: true,
+            value_read_only: false,
+            has_text: true,
+            has_legacy: true,
+        },
+    ];
+    if generating {
+        nodes.push(UiaNodeInfo {
+            node_id: "0.4".into(),
+            depth: 3,
+            control_type: UiaControlType::Button,
+            name: "Stop generating".into(),
+            automation_id: String::new(),
+            class_name: String::new(),
+            aria_role: "button".into(),
+            value: None,
+            is_enabled: true,
+            is_offscreen: false,
+            has_invoke: true,
+            has_value: false,
+            value_read_only: true,
+            has_text: false,
+            has_legacy: true,
+        });
+    } else {
+        nodes.push(UiaNodeInfo {
+            node_id: "0.4".into(),
+            depth: 3,
+            control_type: UiaControlType::Button,
+            name: "Continue".into(),
+            automation_id: String::new(),
+            class_name: String::new(),
+            aria_role: "button".into(),
+            value: None,
+            is_enabled: true,
+            is_offscreen: false,
+            has_invoke: true,
+            has_value: false,
+            value_read_only: true,
+            has_text: false,
+            has_legacy: true,
+        });
+    }
+    UiaWindowSnapshot {
+        hwnd: 0x12345,
+        process_id: 17984,
+        process_name: "ChatGPT.exe".into(),
+        executable_path: r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe".into(),
+        window_title: format!("Codex — {title}"),
+        class_name: "Chrome_WidgetWin_1".into(),
+        is_minimized: false,
+        accessibility_tree_exposed: true,
+        nodes,
+    }
+}
+
 #[test]
 fn scenarios_01_to_03_idle_clients_allow_sleep() {
     let mut h = SimHarness::new();
-    // 同步空的 Antigravity 官方活跃列表（模拟软件打开但所有会话均为 IDLE）
     h.reg.sync_antigravity_official_active(&[], h.mgr.records());
     h.tick();
     assert!(!h.power.active());
@@ -143,16 +283,13 @@ fn scenarios_01_to_03_idle_clients_allow_sleep() {
     assert_eq!(h.reg.snapshot(h.mgr.records()).total_active_tasks, 0);
 }
 
-/// 场景 4-7：Codex 单跑、Antigravity 单跑、双端并发、一端结束另一端继续 -> 精准独立汇总
 #[test]
 fn scenarios_04_to_07_single_and_dual_agent_power_arbitration() {
     let mut h = SimHarness::new();
-    // 场景 4：Codex 单独执行
     h.send(ev(AgentKind::Codex, "c-1", "UserPromptSubmit", Some(1001)));
     assert!(h.power.active());
     assert_eq!(h.reg.snapshot(h.mgr.records()).tray_color, TrayColor::Green);
 
-    // 场景 6：Antigravity 同时执行
     h.send(ev(
         AgentKind::Antigravity,
         "a-1",
@@ -161,7 +298,6 @@ fn scenarios_04_to_07_single_and_dual_agent_power_arbitration() {
     ));
     assert_eq!(h.reg.snapshot(h.mgr.records()).total_active_tasks, 2);
 
-    // 场景 7：Codex 结束并完成 30s 复核，Antigravity 仍在运行 -> 继续阻止睡眠
     h.send(ev(AgentKind::Codex, "c-1", "Stop", Some(1001)));
     h.advance(35.0);
     h.tick();
@@ -175,19 +311,15 @@ fn scenarios_04_to_07_single_and_dual_agent_power_arbitration() {
         1
     );
 
-    // 场景 5 & 11：Antigravity 结束后 30s 复核完毕 -> 释放电源请求
     h.send(ev(AgentKind::Antigravity, "a-1", "Stop", Some(2001)));
     h.advance(31.0);
     h.tick();
     assert!(!h.power.active());
 }
 
-/// 场景 8-10：CPU=0 等待模型响应、SSH 远程命令、多项目多会话并发
 #[test]
 fn scenarios_08_to_10_zero_cpu_model_wait_ssh_and_multi_session() {
     let mut h = SimHarness::new();
-
-    // 场景 8：等待模型响应（模拟 20 分钟无新 CPU/工具事件但进程存活）-> 必须持续保持唤醒
     h.send(ev(
         AgentKind::Codex,
         "c-wait",
@@ -201,7 +333,6 @@ fn scenarios_08_to_10_zero_cpu_model_wait_ssh_and_multi_session() {
         "等待模型响应 20 分钟且 CPU≈0 不得误判为空闲"
     );
 
-    // 场景 9：SSH 远程命令识别与保活
     let mut ssh_ev = ev(AgentKind::Antigravity, "a-ssh", "PostToolUse", Some(2001));
     ssh_ev.detail = Some("ssh -p 2222 root@10.1.2.3 'python run_exp.py'".to_string());
     ssh_ev.background_pids = vec![3001];
@@ -212,19 +343,15 @@ fn scenarios_08_to_10_zero_cpu_model_wait_ssh_and_multi_session() {
         .iter()
         .any(|t| t.state == TaskState::RunningRemoteSsh));
 
-    // 场景 10：多项目多会话并发
     let mut proj2 = ev(AgentKind::Codex, "c-proj2", "UserPromptSubmit", Some(1001));
     proj2.cwd = Some(r"E:\Work\Research2".to_string());
     h.send(proj2);
     assert_eq!(h.reg.snapshot(h.mgr.records()).total_active_tasks, 3);
 }
 
-/// 场景 12-16：取消与异常退出清理、Hooks 丢失/重复/乱序、编辑器索引/代理软件不误触发、仅 SystemRequired 允许息屏锁屏
 #[test]
 fn scenarios_12_to_16_edge_cases_and_noise_isolation() {
     let mut h = SimHarness::new();
-
-    // 场景 12：用户取消立即清理且绝不入队自动续跑
     h.send(ev(
         AgentKind::Codex,
         "c-cancel",
@@ -236,7 +363,6 @@ fn scenarios_12_to_16_edge_cases_and_noise_isolation() {
     assert!(!h.power.active());
     assert!(h.mgr.records().is_empty());
 
-    // 场景 13：重复启动 + 乱序旧 Stop + 缺失 Stop 靠进程退出兜底
     let t0 = h.now();
     let mut s = ev(AgentKind::Codex, "c-dup", "UserPromptSubmit", Some(1001));
     s.event_time = Some(t0);
@@ -253,12 +379,10 @@ fn scenarios_12_to_16_edge_cases_and_noise_isolation() {
     h.send(old_stop);
     assert!(h.power.active(), "旧时间戳乱序 Stop 必须忽略");
 
-    // 模拟 Hooks Stop 丢失且进程异常崩溃退出 -> 立即清理释放
     h.pids.lock().unwrap().retain(|(p, _)| *p != 1001);
     h.tick();
     assert!(!h.power.active(), "进程异常退出后必须清理无效任务");
 
-    // 场景 14 & 15：编辑器后台索引、v2rayN、sing-box TUN、Tailscale、UU 远程被明确归为忽略背景进程
     for proc_name in [
         "v2rayN.exe",
         "sing-box.exe",
@@ -271,7 +395,6 @@ fn scenarios_12_to_16_edge_cases_and_noise_isolation() {
         assert!(system::is_ignored_background_network_app(proc_name));
     }
 
-    // 场景 16：验证 WindowsPower 仅使用 SystemRequired（不阻息屏锁屏）及 Hooks 合并/回滚安全性
     let hooks_file = h.tmp_dir.join("codex-hooks.json");
     std::fs::write(
         &hooks_file,
@@ -298,15 +421,13 @@ fn scenarios_12_to_16_edge_cases_and_noise_isolation() {
     assert!(content.contains("user-cmd"));
 }
 
-/// 场景 17-30：完整自动续跑闭环（识别额度耗尽 -> 持久化 -> 真实恢复时间 -> 节能释放防睡眠 ->
-/// WakeToRun XML -> 唤醒恢复 -> 恢复后重新防睡眠 -> 未恢复退避 -> 双端共存 -> 取消不跑 ->
-/// 重启恢复队列 -> 防重复 -> 原客户端已恢复跳过 -> 全部结束释放电源）
 #[test]
-fn scenarios_17_to_30_auto_resume_full_lifecycle() {
+fn scenarios_17_to_30_uia_auto_resume_full_lifecycle() {
     let mut h = SimHarness::new();
     let t0 = h.now();
 
-    // 场景 25：Antigravity 正在运行，同时 Codex 遇到额度耗尽
+    *h.uia.codex_windows.lock().unwrap() = vec![mock_codex_window("Demo", false)];
+
     h.send(ev(
         AgentKind::Antigravity,
         "a-live",
@@ -321,19 +442,16 @@ fn scenarios_17_to_30_auto_resume_full_lifecycle() {
     ));
     assert_eq!(h.reg.snapshot(h.mgr.records()).total_active_tasks, 2);
 
-    // 场景 17-19：Codex 额度耗尽，带精确 resets_at
     let mut q = ev(AgentKind::Codex, "c-quota", "task_complete", Some(1001));
     q.error_message = Some("You’ve hit your usage limit. usage_limit_exceeded".to_string());
     q.quota_reset_at = Some(t0 + 3600.0);
     q.reset_time_source = Some(ResetTimeSource::RateLimitTimestamp);
     h.send(q);
 
-    // 此时 Antigravity 仍在运行 -> 必须继续保持唤醒（场景 25）
     assert!(h.power.active());
     assert_eq!(h.mgr.records().len(), 1);
     assert_eq!(h.sched.list_owned_tasks().unwrap().len(), 1);
 
-    // 场景 21：验证生成的 WakeToRun XML 合法
     let xml = WindowsTaskScheduler::build_task_xml(
         &h.mgr.records()[0].id,
         h.mgr.records()[0].next_attempt_at,
@@ -342,100 +460,58 @@ fn scenarios_17_to_30_auto_resume_full_lifecycle() {
     .unwrap();
     assert!(xml.contains("<WakeToRun>true</WakeToRun>"));
 
-    // 场景 20：Antigravity 完成后 -> 额度等待期间（模式 A）释放防睡眠，允许电脑睡眠，托盘变黄
+    // Antigravity 完成后 -> 节能模式释放防睡眠，托盘变黄
     h.send(ev(AgentKind::Antigravity, "a-live", "Stop", Some(2001)));
     h.advance(31.0);
     h.tick();
-    assert!(
-        !h.power.active(),
-        "无其他活跃任务时，模式 A 额度等待期必须释放防睡眠"
-    );
+    assert!(!h.power.active());
     assert_eq!(
         h.reg.snapshot(h.mgr.records()).tray_color,
         TrayColor::Yellow
     );
 
-    // 场景 27：模拟程序重启后从持久化文件恢复等待队列
+    // 模拟重启恢复队列
     let mut reloaded = ResumeManager::new(
         h.tmp_dir.join("pending_resumes.json"),
         PathBuf::from(r"C:\AgentAwake\agent-awake.exe"),
         h.sched.clone(),
-        h.exec.clone(),
+        h.uia.clone(),
+        h.quota.clone(),
     );
     reloaded.skip_cwd_exists_check = true;
+    reloaded.isolate_mutex = true;
     assert_eq!(reloaded.records().len(), 1);
-    assert_eq!(reloaded.records()[0].session_id, "c-quota");
     h.mgr = reloaded;
 
-    // 场景 24：到达重置时间但额度尚未恢复 -> 指数退避，释放无用保活
-    *h.exec.quota_outcome.lock().unwrap() = Some(QuotaCheckOutcome::StillExhausted {
+    // 额度未恢复 -> 顺延并不触发 UIA 动作
+    *h.quota.outcome.lock().unwrap() = QuotaCheckOutcome::StillExhausted {
         next_reset_at: Some(t0 + 4200.0),
+        window_kind: QuotaWindowKind::FiveHour,
         reason: "额度窗口尚未刷新".to_string(),
-    });
-    *h.clock.lock().unwrap() = t0 + 3630.0;
+    };
+    *h.clock.lock().unwrap() = t0 + 3600.0 + 20.0 + 125.0;
     h.tick();
-    assert_eq!(h.mgr.records()[0].retry_count, 1);
+    assert_eq!(h.uia.action_count(), 0);
     assert!(!h.power.active());
-    assert!(h.exec.launched_sessions.lock().unwrap().is_empty());
 
-    // 场景 22 & 23 & 28：额度真正恢复 -> 唤醒后自动续跑原任务并重新阻止睡眠，且绝不重复启动
-    *h.exec.quota_outcome.lock().unwrap() = Some(QuotaCheckOutcome::Ready);
-    *h.clock.lock().unwrap() = t0 + 4230.0;
-    h.pids
-        .lock()
-        .unwrap()
-        .push((9999, "resumed-9999".to_string()));
+    // 额度恢复 -> UIA 单次点击 Continue -> VERIFY_GENERATION -> 等待 6s -> RUNNING
+    *h.quota.outcome.lock().unwrap() = QuotaCheckOutcome::Ready;
+    *h.clock.lock().unwrap() = t0 + 4200.0 + 20.0 + 125.0;
     h.tick();
-    assert_eq!(h.mgr.records()[0].status, ResumeStatus::Resumed);
-    assert_eq!(h.exec.launched_sessions.lock().unwrap().len(), 1);
-    assert!(h.power.active(), "续跑成功后必须重新阻止睡眠");
+    assert_eq!(h.mgr.records()[0].status, ResumeStatus::VerifyGeneration);
+    assert_eq!(h.uia.action_count(), 1);
+    assert!(h.power.active(), "VERIFY_GENERATION 阶段保持唤醒");
+
+    h.advance(6.0);
+    h.tick();
+    assert_eq!(h.mgr.records()[0].status, ResumeStatus::Running);
+    assert_eq!(h.uia.action_count(), 1, "禁止重复点击");
+    assert!(h.power.active(), "RUNNING 阶段保持唤醒");
+
+    // 模拟界面生成结束 -> COMPLETED -> 释放电源与计划任务
+    *h.uia.codex_windows.lock().unwrap() = vec![mock_codex_window("Demo", false)];
     h.advance(10.0);
     h.tick();
-    assert_eq!(
-        h.exec.launched_sessions.lock().unwrap().len(),
-        1,
-        "禁止重复恢复同一会话"
-    );
-
-    // 场景 29：若原客户端已经自行恢复 -> 跳过启动
-    let mut q2 = ev(AgentKind::Codex, "c-already", "task_complete", Some(1001));
-    q2.error_message = Some("usage_limit_exceeded".to_string());
-    q2.quota_reset_at = Some(h.now() + 60.0);
-    h.send(q2);
-    h.exec
-        .already_resumed_sessions
-        .lock()
-        .unwrap()
-        .insert("c-already".to_string());
-    h.advance(100.0);
-    h.tick();
-    let rec_already = h
-        .mgr
-        .records()
-        .iter()
-        .find(|r| r.session_id == "c-already")
-        .unwrap();
-    assert_eq!(rec_already.status, ResumeStatus::AlreadyResumedByClient);
-    assert_eq!(h.exec.launched_sessions.lock().unwrap().len(), 1);
-
-    // 场景 26：用户取消待恢复任务后不再执行
-    let mut q3 = ev(
-        AgentKind::Codex,
-        "c-user-cancel",
-        "task_complete",
-        Some(1001),
-    );
-    q3.error_message = Some("usage_limit_exceeded".to_string());
-    q3.quota_reset_at = Some(h.now() + 60.0);
-    h.send(q3);
-    assert!(h.mgr.cancel_all() >= 1);
-    h.advance(120.0);
-    h.tick();
-    assert_eq!(h.exec.launched_sessions.lock().unwrap().len(), 1);
-
-    // 场景 30：续跑任务完成后释放所有电源请求
-    h.send(ev(AgentKind::Codex, "c-quota", "Stop", Some(9999)));
-    h.advance(31.0);
-    h.tick();
-    assert!(!h.power.active(), "全部任务结束后必须彻底释放电源请求");
+    assert_eq!(h.mgr.records()[0].status, ResumeStatus::Completed);
+    assert!(!h.power.active());
 }

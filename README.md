@@ -43,8 +43,9 @@ Unlike generic "Always Awake" or mouse-jiggler tools:
 
 - **Precision Dual-Agent Task Detection**: Combines official lifecycle Hooks, structured rollout logs (`~/.codex/sessions/**/*.jsonl`), read-only Antigravity local state DB (`conversation_summaries.db` + `-wal` via Windows built-in `winsqlite3.dll`), process-creation fingerprints, and optional stdio MCP leases.
 - **Unified Windows Power Arbitration**: Uses native `PowerCreateRequest` / `PowerSetRequest` / `PowerClearRequest`. One agent finishing never clears the wake lock while another agent is still active.
-- **Quota-Exhaustion Auto-Resume**: Detects quota exhaustion, saves minimal non-sensitive task context, schedules wake-to-run recovery (or holds awake in opt-in Mode B), and resumes supported CLI/Codex sessions without bypassing sandbox or approval rules.
-- **Modern Native Windows 11 UI + System Tray**: Pure Rust Win32 + DWM + GDI+ interface (~1.1 MB executable, ~13 MB tray memory, 0% idle CPU) with dark & light themes, pastel frosted-glass agent cards, and a `--legacy-ui` fallback.
+- **Quota-Exhaustion Desktop UIA Auto-Resume**: Detects quota exhaustion, saves minimal non-sensitive task context, schedules wake-to-run recovery (or holds awake in opt-in Mode B) with 2–10 minute reset jitter, 24-hour wake horizon protection, and 401/403/429 circuit breaking, then safely continues verified **Codex Desktop** and **Antigravity Desktop** sessions via native Windows COM UI Automation (UIA) without touching writer locks, killing apps, or clicking blind screen coordinates.
+- **Custom Temporary Wake Hold & Safe Log Clearing**: Set a persistent 1–24 hour temporary system wake hold (still allowing display turn-off) with live countdown and automatic policy restoration, and clear rotated logs in one click with a confirmation dialog while preserving all settings and active tasks.
+- **Modern Native Windows 11 UI + System Tray**: Pure Rust Win32 + DWM + GDI+ interface (~1.2 MB executable, ~13 MB tray memory, 0% idle CPU) with dark & light themes, pastel frosted-glass agent cards, synchronized sleep policy controls, and a `--legacy-ui` fallback.
 - **Zero Bloat & Local-Only Security**: No Electron, no WebView2, no Python/Node runtime, zero network ports, zero telemetry, and current-user SDDL Named Pipe isolation.
 
 ---
@@ -89,25 +90,25 @@ Google Antigravity (Hooks + DB + MCP) ──┘       (30s grace, PID        (Po
 
 | Client | Task Detection & Anti-Sleep | Quota-Recovery Auto-Resume | Notes |
 |---|---|---|---|
-| **OpenAI Codex Desktop** | Supported (Hooks + shared rollout logs) | Supported (`codex exec resume`) | Shares `~/.codex/sessions` and `state_5.sqlite` with Codex CLI |
-| **OpenAI Codex CLI** | Supported (Hooks + rollout logs) | Supported (`codex exec resume`) | Automatically passes `--skip-git-repo-check`; never bypasses sandbox/approvals |
-| **Google Antigravity CLI (`agy`)** | Supported (Hooks + local DB) | Supported (`agy --conversation <id> --print`) | Never passes `--dangerously-skip-permissions` |
-| **Google Antigravity Desktop** | Supported (Hooks + `conversation_summaries.db` + `-wal`) | **Manual Notification Only (`ManualOnly`)** | Desktop conversations have no official headless resume API; Agent Awake saves a record and sends a native Windows notification instead of faking mouse clicks |
+| **OpenAI Codex Desktop** | Supported (Hooks + shared rollout logs) | Supported (**Native Windows UIA**) | Multi-factor target window & session verification, unambiguous `Continue` invocation, and 5–30s generation verification; never kills Desktop or modifies writer locks |
+| **OpenAI Codex CLI** | Supported (Hooks + rollout logs) | Detection & wake tracking | v0.2.1 unifies auto-resume on native Desktop UIA (no unattended CLI fork/resume) |
+| **Google Antigravity Desktop** | Supported (Hooks + `conversation_summaries.db` + `-wal`) | Supported (**Native Windows UIA**) | Verifies target window & session via Windows UIA accessibility tree; pauses cleanly into `WAITING_FOR_UNLOCK` if the screen is locked |
+| **Google Antigravity CLI (`agy`)** | Supported (Hooks + local DB) | Detection & wake tracking | Never passes `--dangerously-skip-permissions` |
 
 ---
 
 ## Download & Installation
 
-### Option A: Windows x64 Portable (Recommended for v0.1.0)
+### Option A: Windows x64 Portable (Recommended for v0.2.1)
 
-1. Download `Agent-Awake-v0.1.0-windows-x64-portable.zip` and `SHA256SUMS.txt` from the [GitHub Releases](../../releases) page.
+1. Download `Agent-Awake-v0.2.1-windows-x64-portable.zip` and `SHA256SUMS.txt` from the [GitHub Releases](../../releases) page.
 2. Verify the SHA-256 checksum in PowerShell:
    ```powershell
-   Get-FileHash .\Agent-Awake-v0.1.0-windows-x64-portable.zip -Algorithm SHA256
+   Get-FileHash .\Agent-Awake-v0.2.1-windows-x64-portable.zip -Algorithm SHA256
    ```
 3. Extract the archive and run `agent-awake-app.exe`.
 
-> **SmartScreen Notice:** Initial v0.1.0 binaries are not Authenticode-signed. Windows SmartScreen may show an "Unknown publisher" warning on first launch. You can verify `SHA256SUMS.txt` or build directly from source.
+> **SmartScreen Notice:** Release binaries are not Authenticode-signed. Windows SmartScreen may show an "Unknown publisher" warning on first launch. You can verify `SHA256SUMS.txt` or build directly from source.
 
 ### Option B: Per-User Install Script (Included in Portable ZIP)
 
@@ -170,13 +171,14 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 
 When a running task hits a model usage limit:
 
-1. Agent Awake extracts the real reset timestamp (`rate_limits.*.resets_at` or `try again at ...`) when available, or falls back to a configurable retry interval.
-2. It persists minimal context to `%LOCALAPPDATA%\AgentAwake\pending_resumes.json` (no tokens, cookies, or secrets) and checks whether the original client already resumed the session before launching anything.
-3. On retry, it sends a safety-first continuation prompt instructing the agent to inspect repository state first and avoid repeating destructive operations, while preserving the original sandbox/approval policy.
+1. Agent Awake extracts the real reset timestamp (`rate_limits.*.resets_at` or `try again at ...`) when available (with optional on-demand read-only Codex quota verification), applies 2–10 minute randomized jitter and a 24-hour wake horizon guard, or falls back to a configurable retry interval.
+2. It persists minimal context to `%LOCALAPPDATA%\AgentAwake\pending_resumes.json` (no tokens, cookies, or secrets) and enforces a cross-process scheduler mutex plus 401/403/ambiguous-429 circuit breaking and bounded transient-network backoff (1 / 3 / 5 min).
+3. Once unlocked and stabilized (30–60s after OS wake), the native Windows COM UIA engine locates and verifies the exact Codex Desktop or Antigravity Desktop session, invokes an unambiguous `Continue` button or safe empty-input submit, and verifies generation start within 5–30 seconds without duplicate sends.
 
 **Honest limitations:**
-- Auto-resume cannot be guaranteed 100% across every client version, hardware sleep state, or network condition.
-- Antigravity Desktop sessions are transparently marked `ManualOnly` because no official headless continuation API exists for Desktop conversations.
+- Auto-resume cannot be guaranteed 100% across every desktop app update, hardware sleep state, or network condition.
+- Agent Awake never bypasses Windows lock screens: if the desktop session is locked at resume time, the task pauses safely in `WAITING_FOR_UNLOCK` until you sign back in.
+- If multiple matching sessions are ambiguous or the target app does not expose its UIA accessibility tree, Agent Awake refuses to guess or click blind screen coordinates (`TARGET_UNVERIFIED` / `UIA_UNSUPPORTED`).
 - Windows scheduled wake (`<WakeToRun>true</WakeToRun>`) depends on OS power policy and hardware RTC wake support.
 
 ---
@@ -202,8 +204,10 @@ Switch anytime from the main window, system tray menu, or CLI (`agent-awake resu
 agent-awake status [--json]
 agent-awake hooks status|install|repair|uninstall [--agent codex|antigravity|all]
 agent-awake pause on|off
-agent-awake hold <minutes|forever|off>
+agent-awake hold <1-24>h|<minutes>|off
 agent-awake resume list|cancel|retry|enable|disable|mode energy|reliable
+agent-awake uia-audit [--json]
+agent-awake logs path|clear --yes
 agent-awake autostart status|enable|disable
 agent-awake scheduler list|clear
 agent-awake diag

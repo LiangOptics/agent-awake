@@ -127,12 +127,13 @@ impl LegacyStatusWindow {
             SendMessageW(edit_hwnd, WM_SETFONT, font as WPARAM, 1);
         }
 
-        let buttons: [(&str, usize, i32, i32, i32); 6] = [
+        let buttons: [(&str, usize, i32, i32, i32); 7] = [
             ("暂停/恢复防睡眠", CMD_TOGGLE_PAUSE, 16, 368, 134),
-            ("临时保持 1 小时", CMD_HOLD_1H, 160, 368, 134),
+            ("自定义临时保持", CMD_HOLD_CUSTOM, 160, 368, 134),
             ("切换自动续跑", CMD_TOGGLE_AUTO_RESUME, 304, 368, 134),
             ("立即尝试恢复", CMD_RETRY_NOW, 448, 368, 140),
-            ("切换等待模式(A/B)", CMD_TOGGLE_MODE_AB, 16, 408, 180),
+            ("切换睡眠策略", CMD_TOGGLE_MODE_AB, 16, 408, 180),
+            ("清除日志", CMD_CLEAR_LOGS, 304, 408, 134),
             ("打开日志文件", CMD_OPEN_LOG, 448, 408, 140),
         ];
         let btn_cls = wide("BUTTON");
@@ -167,6 +168,10 @@ impl LegacyStatusWindow {
             font,
             last_text: text,
         }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
     }
 
     pub unsafe fn show_and_focus(&self) {

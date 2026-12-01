@@ -136,22 +136,75 @@ impl DetectionSource {
     }
 }
 
-/// 额度等待期间的睡眠策略。
+/// 睡眠策略（决定系统默认电源保护行为与额度等待期间策略）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuotaWaitMode {
-    /// 模式 A（默认）：节能模式。释放防睡眠允许系统正常睡眠，并创建 WakeToRun 定时唤醒任务。
+    /// 节能睡眠（默认）：空闲时允许系统睡眠，并创建 WakeToRun 定时唤醒任务。
     #[default]
     EnergySaving,
-    /// 模式 B（用户主动开启）：可靠续跑模式。等待期间保持系统唤醒但允许显示器关闭。
+    /// 保持唤醒（用户主动开启）：立即禁止 Windows 系统睡眠，允许显示器正常关闭。
     ReliableResume,
 }
 
 impl QuotaWaitMode {
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::EnergySaving => "模式 A：节能模式（允许睡眠 + 定时唤醒）",
-            Self::ReliableResume => "模式 B：可靠续跑模式（保持系统唤醒，允许息屏）",
+            Self::EnergySaving => "节能睡眠（允许睡眠 + 定时唤醒）",
+            Self::ReliableResume => "保持唤醒（不休眠，允许息屏）",
+        }
+    }
+}
+
+/// 唯一权威系统电源生效状态（由状态管理器统一计算，同步驱动 Windows 电源 API、主界面、右上角徽章与托盘）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectivePowerState {
+    /// 空闲，允许系统睡眠 (`AUTO_IDLE`)。
+    #[default]
+    AutoIdle,
+    /// 有活跃 AI 任务运行，禁止系统睡眠 (`TASK_KEEP_AWAKE`)。
+    TaskKeepAwake,
+    /// 用户主动设置保持唤醒，禁止系统睡眠，允许息屏 (`MANUAL_KEEP_AWAKE`)。
+    ManualKeepAwake,
+    /// 临时保持唤醒生效中，尚未到期 (`TEMPORARY_KEEP_AWAKE`)。
+    TemporaryKeepAwake,
+    /// 正在执行 UIA 自动续跑，暂时保持系统唤醒 (`RESUME_KEEP_AWAKE`)。
+    ResumeKeepAwake,
+    /// Windows 电源请求失败 (`POWER_REQUEST_FAILED`)。
+    PowerRequestFailed,
+}
+
+impl EffectivePowerState {
+    pub fn code_str(self) -> &'static str {
+        match self {
+            Self::AutoIdle => "AUTO_IDLE",
+            Self::TaskKeepAwake => "TASK_KEEP_AWAKE",
+            Self::ManualKeepAwake => "MANUAL_KEEP_AWAKE",
+            Self::TemporaryKeepAwake => "TEMPORARY_KEEP_AWAKE",
+            Self::ResumeKeepAwake => "RESUME_KEEP_AWAKE",
+            Self::PowerRequestFailed => "POWER_REQUEST_FAILED",
+        }
+    }
+
+    pub fn is_keeping_awake(self) -> bool {
+        matches!(
+            self,
+            Self::TaskKeepAwake
+                | Self::ManualKeepAwake
+                | Self::TemporaryKeepAwake
+                | Self::ResumeKeepAwake
+        )
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::AutoIdle => "空闲 · 允许睡眠",
+            Self::TaskKeepAwake => "运行中 · 阻止睡眠",
+            Self::ManualKeepAwake => "保持唤醒 · 允许息屏",
+            Self::TemporaryKeepAwake => "临时保持 · 允许息屏",
+            Self::ResumeKeepAwake => "UIA 续跑 · 保持唤醒",
+            Self::PowerRequestFailed => "电源请求失败",
         }
     }
 }
@@ -207,6 +260,9 @@ pub struct TaskRecord {
     /// 租约硬上限（仅用于 MCP/手动定时；真实 Agent 长任务不因超时被误判为僵尸）。
     pub expires_at: Option<f64>,
     pub detail: Option<String>,
+    /// Codex 任务运行模式标识（Desktop 交互模式 vs CLI 无人值守模式）。
+    #[serde(default)]
+    pub execution_mode: Option<CodexExecutionMode>,
 }
 
 /// 待自动续跑任务所属的客户端子类型。
@@ -221,54 +277,327 @@ pub enum ResumeClientKind {
 impl ResumeClientKind {
     pub fn display_zh(self) -> &'static str {
         match self {
-            Self::Codex => "Codex",
-            Self::AntigravityCli => "Antigravity CLI (agy)",
+            Self::Codex => "Codex Desktop",
+            Self::AntigravityCli => "Antigravity Desktop",
             Self::AntigravityDesktop => "Antigravity Desktop",
         }
     }
 
-    pub fn supports_headless_resume(self) -> bool {
-        matches!(self, Self::Codex | Self::AntigravityCli)
+    pub fn supports_uia_resume(self) -> bool {
+        matches!(
+            self,
+            Self::Codex | Self::AntigravityDesktop | Self::AntigravityCli
+        )
+    }
+
+    pub fn is_codex(self) -> bool {
+        matches!(self, Self::Codex)
     }
 }
 
-/// 待续跑任务状态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// 统一桌面自动续跑运行模式（v0.2.1 彻底移除 CLI 无人值守模式与 Fork，统一为 Windows 原生 UIA）。
+/// 保留历史 serde 别名以便平滑兼容旧 `config.json` 与 `pending_resumes.json`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ResumeStatus {
-    /// 等待额度恢复。
-    WaitingQuota,
-    /// 已安排定时唤醒/触发。
-    Scheduled,
-    /// 正在执行续跑命令。
-    Resuming,
-    /// 已成功续跑。
-    Resumed,
-    /// 原客户端已自行继续执行，已跳过。
-    AlreadyResumedByClient,
-    /// 客户端不支持无头自动续跑，仅保留记录并通知用户。
-    ManualOnly,
-    /// 用户主动取消。
-    Canceled,
-    /// 达到最大重试次数或不可恢复失败。
-    Failed,
+pub enum CodexExecutionMode {
+    #[default]
+    #[serde(alias = "desktop_interactive", alias = "cli_unattended")]
+    DesktopUia,
 }
 
-impl ResumeStatus {
-    pub fn is_pending(self) -> bool {
-        matches!(self, Self::WaitingQuota | Self::Scheduled | Self::Resuming)
+impl CodexExecutionMode {
+    pub fn code_str(self) -> &'static str {
+        match self {
+            Self::DesktopUia => "DESKTOP_UIA",
+        }
     }
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::WaitingQuota => "等待额度恢复",
-            Self::Scheduled => "已安排定时恢复",
-            Self::Resuming => "正在自动续跑",
-            Self::Resumed => "已成功续跑",
-            Self::AlreadyResumedByClient => "原客户端已继续（已跳过）",
-            Self::ManualOnly => "需手动继续（客户端不支持无头恢复）",
+            Self::DesktopUia => "Desktop UIA 自动续跑",
+        }
+    }
+
+    pub fn description_zh(self) -> &'static str {
+        "通过 Windows 原生 UI Automation 操作原会话，不使用 CLI，不创建 Fork。"
+    }
+
+    pub fn badge_zh(self) -> &'static str {
+        match self {
+            Self::DesktopUia => "Desktop UIA",
+        }
+    }
+
+    /// 兼容元数据推导入口（v0.2.1 统一归入 DesktopUia）。
+    pub fn infer_from_metadata(_source: Option<&str>, _originator: Option<&str>) -> Self {
+        Self::DesktopUia
+    }
+}
+
+/// 额度耗尽窗口分类（严格区分 5 小时、每周、双重耗尽与其他限制）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaWindowKind {
+    FiveHour,
+    Weekly,
+    Both,
+    Other,
+    #[default]
+    Unknown,
+}
+
+impl QuotaWindowKind {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::FiveHour => "5 小时额度窗口",
+            Self::Weekly => "每周额度窗口",
+            Self::Both => "5 小时与每周额度均已耗尽",
+            Self::Other => "其他模型或功能限制",
+            Self::Unknown => "未知额度窗口",
+        }
+    }
+}
+
+/// 续跑失败/阻塞错误分类（驱动严格熔断、有限网络退避或人工介入提示）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeErrorClass {
+    /// 401 未认证：立即熔断，通知用户。
+    AuthUnauthorized,
+    /// 403 无权限/封禁：立即熔断，通知用户。
+    AuthForbidden,
+    /// 429 明确额度耗尽：等待官方额度重置。
+    QuotaExhausted429,
+    /// 429 但无明确额度重置信息：暂停并通知，不快速重试。
+    RateLimitAmbiguous429,
+    /// 502/503/504、DNS、连接超时等临时网络错误：1/3/5 分钟有限退避（最多 3 次）。
+    TransientNetwork,
+    /// 历史兼容项（UIA 模式不再将桌面端持锁视为冲突）。
+    WriterLockConflict,
+    /// 目标窗口/会话不存在。
+    ThreadNotFound,
+    /// 目标会话无法可靠匹配或存在多候选歧义（防发错对话，严格中止）。
+    TargetUnverified,
+    /// Windows 桌面处于锁屏状态（禁止绕过锁屏，等待用户解锁）。
+    SessionLocked,
+    /// 目标应用未向 Windows UIA 暴露所需可访问控件树。
+    UiaUnsupported,
+    /// UIA 探测或生成确认超时。
+    UiaTimeout,
+    /// 需要用户审批确认：暂停任务等待人工批准。
+    ApprovalRequired,
+    /// 原会话不可自动恢复（需人工处理）。
+    SessionUnrecoverable,
+    /// 未知错误：立即熔断，不盲目重试。
+    Unknown,
+}
+
+impl ResumeErrorClass {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::AuthUnauthorized => "认证失败 (401)",
+            Self::AuthForbidden => "权限受限 (403)",
+            Self::QuotaExhausted429 => "额度耗尽 (429)",
+            Self::RateLimitAmbiguous429 => "限流但无明确重置时间 (429)",
+            Self::TransientNetwork => "临时网络故障",
+            Self::WriterLockConflict => "会话状态占用",
+            Self::ThreadNotFound => "目标窗口或会话未找到",
+            Self::TargetUnverified => "目标会话未通过安全验证",
+            Self::SessionLocked => "系统处于锁屏状态",
+            Self::UiaUnsupported => "应用未暴露完整 UIA 控件树",
+            Self::UiaTimeout => "UIA 续跑确认超时",
+            Self::ApprovalRequired => "等待人工审批",
+            Self::SessionUnrecoverable => "原会话需人工恢复",
+            Self::Unknown => "未知错误（已熔断）",
+        }
+    }
+}
+
+/// 待续跑任务状态（原生 Windows UIA 自动续跑完整状态机，兼容旧版持久化 JSON 别名）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeStatus {
+    /// 等待额度恢复 (`WAITING_FOR_RESET`，兼容历史 `waiting_quota` / `scheduled`)。
+    #[serde(alias = "waiting_quota", alias = "scheduled")]
+    WaitingReset,
+    /// Windows 睡眠/休眠唤醒后静置稳定（30–60 秒）(`SYSTEM_RESUME`，兼容历史 `waiting_system_resume`)。
+    #[serde(alias = "waiting_system_resume")]
+    SystemResume,
+    /// 临时申请显示器亮屏准备 UIA 检测 (`WAITING_FOR_DISPLAY`)。
+    WaitingForDisplay,
+    /// 检查交互用户会话与锁屏状态 (`CHECK_SESSION_UNLOCKED`)。
+    CheckSessionUnlocked,
+    /// 检测到系统处于锁屏状态，等待用户手动解锁 (`WAITING_FOR_UNLOCK`)。
+    WaitingForUnlock,
+    /// 通过进程与窗口重新定位目标应用窗口 (`FIND_TARGET_WINDOW`)。
+    FindTargetWindow,
+    /// 多重校验目标会话身份以防发错对话 (`VERIFY_TARGET_SESSION`)。
+    VerifyTargetSession,
+    /// 检查目标会话当前 UI 状态（是否生成中、额度提示、按钮、输入框）(`INSPECT_UI_STATE`)。
+    InspectUiState,
+    /// 查找可见且可用的 Continue / Retry 控件 (`FIND_CONTINUE_BUTTON`)。
+    FindContinueButton,
+    /// 执行单次 UIA Invoke 或受控输入框回退 (`INVOKE_CONTINUE`)。
+    InvokeContinue,
+    /// 动作执行后等待 5–30 秒通过 UIA 验证是否真正进入生成态 (`VERIFY_GENERATION`，兼容历史 `starting` / `resuming`)。
+    #[serde(alias = "starting", alias = "resuming")]
+    VerifyGeneration,
+    /// UIA 已确认进入生成状态，任务运行中 (`RUNNING`)。
+    Running,
+    /// 临时网络错误有限退避等待（1/3/5 分钟，最多 3 次）(`RETRY_WAIT`，兼容历史锁等待状态)。
+    #[serde(alias = "waiting_for_writer_release", alias = "lock_status_unknown")]
+    RetryWait,
+    /// UIA 识别到生成结束，已确认完成 (`COMPLETED`，兼容历史 `resumed`)。
+    #[serde(alias = "resumed")]
+    Completed,
+    /// 目标桌面应用已自行继续生成，已跳过 (`ALREADY_RESUMED_BY_CLIENT`)。
+    AlreadyResumedByClient,
+    /// 未找到目标应用窗口 (`TARGET_NOT_FOUND`)。
+    TargetNotFound,
+    /// 无法可靠确认目标会话或存在多个歧义候选，已禁止发送 (`TARGET_UNVERIFIED`)。
+    TargetUnverified,
+    /// 目标应用界面未向 Windows UIA 暴露可用控件树 (`UIA_UNSUPPORTED`)。
+    UiaUnsupported,
+    /// UIA 状态检测或生成验证超时 (`UIA_TIMEOUT`)。
+    UiaTimeout,
+    /// 自动续跑失败 (`RESUME_FAILED`，兼容历史 `failed`)。
+    #[serde(alias = "failed")]
+    ResumeFailed,
+    /// 需要人工处理/审批/熔断暂停 (`MANUAL_INTERVENTION`，兼容历史 `manual_only`)。
+    #[serde(alias = "manual_only")]
+    ManualIntervention,
+    /// 用户主动取消 (`CANCELLED`，兼容历史 `cancelled`)。
+    #[serde(alias = "cancelled")]
+    Canceled,
+}
+
+impl ResumeStatus {
+    /// 是否仍处于待处理/调度/执行中（非终态，需要保留状态与队列可见性）。
+    pub fn is_pending(self) -> bool {
+        matches!(
+            self,
+            Self::WaitingReset
+                | Self::SystemResume
+                | Self::WaitingForDisplay
+                | Self::CheckSessionUnlocked
+                | Self::WaitingForUnlock
+                | Self::FindTargetWindow
+                | Self::VerifyTargetSession
+                | Self::InspectUiState
+                | Self::FindContinueButton
+                | Self::InvokeContinue
+                | Self::VerifyGeneration
+                | Self::Running
+                | Self::RetryWait
+        )
+    }
+
+    /// 是否处于需要关注或需人工处理的异常挂起态（需在主界面和托盘清晰提示）。
+    pub fn is_attention_state(self) -> bool {
+        matches!(
+            self,
+            Self::WaitingForUnlock
+                | Self::TargetNotFound
+                | Self::TargetUnverified
+                | Self::UiaUnsupported
+                | Self::UiaTimeout
+                | Self::ResumeFailed
+                | Self::ManualIntervention
+        )
+    }
+
+    /// 是否正在主动执行 UIA 续跑流程（此时应维持 `RESUME_KEEP_AWAKE`）。
+    pub fn is_active_execution(self) -> bool {
+        matches!(
+            self,
+            Self::SystemResume
+                | Self::WaitingForDisplay
+                | Self::CheckSessionUnlocked
+                | Self::FindTargetWindow
+                | Self::VerifyTargetSession
+                | Self::InspectUiState
+                | Self::FindContinueButton
+                | Self::InvokeContinue
+                | Self::VerifyGeneration
+                | Self::Running
+        )
+    }
+
+    /// 是否处于需要临时显示器保持开启的 UIA 界面交互窗口。
+    pub fn needs_temp_display(self) -> bool {
+        matches!(
+            self,
+            Self::WaitingForDisplay
+                | Self::CheckSessionUnlocked
+                | Self::FindTargetWindow
+                | Self::VerifyTargetSession
+                | Self::InspectUiState
+                | Self::FindContinueButton
+                | Self::InvokeContinue
+                | Self::VerifyGeneration
+        )
+    }
+
+    /// 是否处于等待调度/解锁/唤醒/退避重试的可推进状态。
+    pub fn is_waiting_trigger(self) -> bool {
+        matches!(
+            self,
+            Self::WaitingReset | Self::SystemResume | Self::WaitingForUnlock | Self::RetryWait
+        )
+    }
+
+    /// 规范化英文状态码（用于日志与诊断）。
+    pub fn code_str(self) -> &'static str {
+        match self {
+            Self::WaitingReset => "WAITING_FOR_RESET",
+            Self::SystemResume => "SYSTEM_RESUME",
+            Self::WaitingForDisplay => "WAITING_FOR_DISPLAY",
+            Self::CheckSessionUnlocked => "CHECK_SESSION_UNLOCKED",
+            Self::WaitingForUnlock => "WAITING_FOR_UNLOCK",
+            Self::FindTargetWindow => "FIND_TARGET_WINDOW",
+            Self::VerifyTargetSession => "VERIFY_TARGET_SESSION",
+            Self::InspectUiState => "INSPECT_UI_STATE",
+            Self::FindContinueButton => "FIND_CONTINUE_BUTTON",
+            Self::InvokeContinue => "INVOKE_CONTINUE",
+            Self::VerifyGeneration => "VERIFY_GENERATION",
+            Self::Running => "RUNNING",
+            Self::RetryWait => "RETRY_WAIT",
+            Self::Completed => "COMPLETED",
+            Self::AlreadyResumedByClient => "ALREADY_RESUMED_BY_CLIENT",
+            Self::TargetNotFound => "TARGET_NOT_FOUND",
+            Self::TargetUnverified => "TARGET_UNVERIFIED",
+            Self::UiaUnsupported => "UIA_UNSUPPORTED",
+            Self::UiaTimeout => "UIA_TIMEOUT",
+            Self::ResumeFailed => "RESUME_FAILED",
+            Self::ManualIntervention => "MANUAL_INTERVENTION",
+            Self::Canceled => "CANCELLED",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::WaitingReset => "等待额度恢复",
+            Self::SystemResume => "唤醒后系统稳定等待",
+            Self::WaitingForDisplay => "等待显示器就绪",
+            Self::CheckSessionUnlocked => "检查桌面解锁状态",
+            Self::WaitingForUnlock => "等待用户解锁桌面",
+            Self::FindTargetWindow => "定位目标应用窗口",
+            Self::VerifyTargetSession => "核验目标会话身份",
+            Self::InspectUiState => "检查界面控件状态",
+            Self::FindContinueButton => "查找继续/重试按钮",
+            Self::InvokeContinue => "执行 UIA 续跑动作",
+            Self::VerifyGeneration => "验证是否进入生成中",
+            Self::Running => "UIA 自动续跑运行中",
+            Self::RetryWait => "等待有限网络重试",
+            Self::Completed => "已完成",
+            Self::AlreadyResumedByClient => "原应用已继续（已跳过）",
+            Self::TargetNotFound => "目标窗口未找到",
+            Self::TargetUnverified => "目标会话不匹配（已中止）",
+            Self::UiaUnsupported => "界面不支持 UIA（需手动）",
+            Self::UiaTimeout => "UIA 续跑确认超时",
+            Self::ResumeFailed => "自动续跑失败",
+            Self::ManualIntervention => "需人工手动继续",
             Self::Canceled => "已取消",
-            Self::Failed => "自动恢复失败",
         }
     }
 }
@@ -278,6 +607,10 @@ impl ResumeStatus {
 pub struct PendingResume {
     pub id: String,
     pub client: ResumeClientKind,
+    /// 运行模式标识：模式 A (Desktop 交互模式) vs 模式 B (CLI 无人值守模式)。
+    #[serde(default)]
+    pub execution_mode: CodexExecutionMode,
+    /// Thread ID / Conversation ID（原会话 ID，绝不因 Fork 覆盖）。
     pub session_id: String,
     pub task_id: String,
     pub cwd: String,
@@ -285,19 +618,118 @@ pub struct PendingResume {
     pub reason: String,
     pub quota_reset_at: Option<f64>,
     pub reset_time_source: ResetTimeSource,
+    #[serde(default)]
+    pub quota_window_kind: QuotaWindowKind,
     pub minimal_context: String,
     /// 原会话沙箱策略（如 read-only / workspace-write / managed），恢复时只保持或更严，绝不提权。
     pub sandbox_policy: Option<String>,
     /// 原会话审批策略（如 on-request / never），绝不擅自放宽。
     pub approval_mode: Option<String>,
     pub model: Option<String>,
+    /// 探测到的 Codex CLI 版本（例如 `codex-cli 0.171.0-alpha.13.2`）。
+    #[serde(default)]
+    pub codex_cli_version: Option<String>,
+    /// 通用/历史重试次数计数。
     pub retry_count: u32,
     pub max_retries: u32,
+    /// 有限网络退避重试次数（严格按 1/3/5 分钟，上限 3 次）。
+    #[serde(default)]
+    pub network_retry_count: u32,
+    /// 当前额度周期生成的随机 Jitter 延迟（秒，2-10 分钟，单周期持久化，重启/重试绝不重新生成）。
+    #[serde(default)]
+    pub jitter_delay_secs: Option<u64>,
+    /// 与 `jitter_delay_secs` 对应的额度重置周期锚点（Unix 秒），仅当重置周期真正变化时才允许重新生成 Jitter。
+    #[serde(default)]
+    pub jitter_cycle_anchor: Option<i64>,
+    /// Windows 唤醒后的稳定保护截止时间（30-60 秒）。
+    #[serde(default)]
+    pub wake_stabilize_until: Option<f64>,
     pub next_attempt_at: f64,
     pub status: ResumeStatus,
     pub can_auto_resume: bool,
     pub scheduler_task_name: Option<String>,
+    /// 识别到的原会话锁持有者（例如 Codex Desktop 的 `codex.exe app-server` PID）。
+    #[serde(default)]
+    pub app_server_pid: Option<i32>,
+    /// 原锁持有者的进程创建时间指纹（防止 PID 退出后被无关进程复用导致误认）。
+    #[serde(default)]
+    pub app_server_identity: Option<String>,
+    /// 当前由 Agent Awake 拉起的续跑 CLI PID。
+    #[serde(default)]
+    pub cli_pid: Option<i32>,
+    /// Fork 回退次数（严格最多 1 次）。
+    #[serde(default)]
+    pub fork_count: u32,
+    /// 是否已经尝试过受控 Fork 回退（防重复分叉保护，单次任务最多允许 1 次）。
+    #[serde(default)]
+    pub fork_attempted: bool,
+    /// 若发生受控 Fork，永久保留被分叉的原父会话 Thread ID。
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    /// 若发生受控 Fork，记录派生出的新 Thread ID。
+    #[serde(default)]
+    pub forked_session_id: Option<String>,
+    /// 命中桌面端持锁后的低频复查次数（自动唤醒场景最多复查 1 次即回退 exec fork）。
+    #[serde(default)]
+    pub lock_recheck_count: u32,
+    /// 本次是否由用户手动点击「立即尝试恢复」触发（桌面端占锁时跳过等待直接受控 Fork）。
+    #[serde(default)]
+    pub manual_retry_requested: bool,
+    /// 本轮正在执行的子进程是否为受控 `codex exec fork`。
+    #[serde(default)]
+    pub current_run_is_fork: bool,
+    /// stdout JSONL 完整日志路径。
+    #[serde(default)]
+    pub stdout_log_path: Option<String>,
+    /// stderr 完整日志路径。
+    #[serde(default)]
+    pub stderr_log_path: Option<String>,
+    /// 最近一次成功结构化事件描述（例如 `thread.started` / `turn.started` / `turn.completed`）。
+    #[serde(default)]
+    pub last_success_event: Option<String>,
+    /// 任务真正确认完成的时间戳。
+    #[serde(default)]
+    pub completed_at: Option<f64>,
+    /// 最近一次错误分类。
+    #[serde(default)]
+    pub last_error_class: Option<ResumeErrorClass>,
     pub last_error: Option<String>,
+    /// 已完成步骤检查点（用于幂等核查与受控 Fork 交接）。
+    #[serde(default)]
+    pub checkpoint_completed_steps: Vec<String>,
+    /// 未完成步骤检查点。
+    #[serde(default)]
+    pub checkpoint_pending_steps: Vec<String>,
+    /// 若任务可能产生重复外部副作用，强制要求人工批准。
+    #[serde(default)]
+    pub requires_manual_fork_approval: bool,
+    /// 目标桌面应用进程可执行文件路径（UIA 进程身份验证，如 OpenAI.Codex 的 ChatGPT.exe 或 Antigravity.exe）。
+    #[serde(default)]
+    pub target_app_path: Option<String>,
+    /// 最近观察到的目标顶层窗口标题提示（仅作辅助线索，恢复时必须重新定位与多重校验）。
+    #[serde(default)]
+    pub target_window_title: Option<String>,
+    /// 目标会话标题（用于防止发错对话的强校验）。
+    #[serde(default)]
+    pub target_session_title: Option<String>,
+    /// 任务标识或关键词指纹（如项目目录名 / 用户任务标识）。
+    #[serde(default)]
+    pub target_task_fingerprint: Option<String>,
+    /// 额外可验证关键词列表（用于在目标会话消息区域或标题中交叉校验）。
+    #[serde(default)]
+    pub target_keywords: Vec<String>,
+    /// 上次成功观察到的 UIA 界面状态摘要。
+    #[serde(default)]
+    pub last_observed_ui_state: Option<String>,
+    /// 本周期是否已发出过一次 UIA 继续/输入动作（硬防重复发送护栏：绝不重复点击或重发“继续”）。
+    #[serde(default)]
+    pub uia_action_dispatched: bool,
+    /// 本周期发出 UIA 动作的时间戳（用于 5–30 秒生成验证超时判断）。
+    #[serde(default)]
+    pub uia_dispatched_at: Option<f64>,
+    /// 最近一次状态转换时间戳（用于每状态超时保护）。
+    #[serde(default)]
+    pub uia_last_transition_at: Option<f64>,
 }
 
 /// 系统托盘指示灯颜色。
@@ -329,9 +761,19 @@ pub struct AgentSummary {
 pub struct StatusSnapshot {
     pub version: String,
     pub updated_at: f64,
+    /// 唯一权威电源生效状态（主界面、右上角徽章、托盘图标与 Tooltip 全部从此字段派生）。
+    #[serde(default)]
+    pub effective_power_state: EffectivePowerState,
+    /// 最近一次 Windows 电源请求失败详情（含 Win32 错误码）。
+    #[serde(default)]
+    pub power_request_error: Option<String>,
     pub preventing_sleep: bool,
     pub prevent_reason: String,
     pub power_paused: bool,
+    /// 临时保持唤醒开始时间戳（Unix 秒）。
+    #[serde(default)]
+    pub temp_hold_started_at: Option<f64>,
+    /// 临时保持唤醒绝对到期时间戳（Unix 秒，与 `manual_hold_until` 保持同步）。
     pub manual_hold_until: Option<f64>,
     pub tray_color: TrayColor,
     pub total_active_tasks: usize,
@@ -340,7 +782,11 @@ pub struct StatusSnapshot {
     pub detection_sources: Vec<String>,
     pub tasks: Vec<TaskRecord>,
     pub auto_resume_enabled: bool,
+    #[serde(default)]
+    pub allow_desktop_lock_fork: bool,
     pub quota_wait_mode: QuotaWaitMode,
+    #[serde(default)]
+    pub codex_execution_mode: CodexExecutionMode,
     pub pending_resumes: Vec<PendingResume>,
     pub next_resume_at: Option<f64>,
     pub last_error: Option<String>,
@@ -359,10 +805,14 @@ pub enum ControlAction {
     SetPauseGuard,
     SetManualHold,
     SetAutoResume,
+    SetDesktopLockFork,
     SetQuotaWaitMode,
+    SetCodexExecutionMode,
     CancelPendingResumes,
     RetryResumeNow,
     TriggerResumeTick,
+    ClearLogs,
+    UiaAudit,
     Shutdown,
 }
 
@@ -382,10 +832,14 @@ pub struct AgentEventPayload {
     pub event_time: Option<f64>,
     pub quota_reset_at: Option<f64>,
     pub reset_time_source: Option<ResetTimeSource>,
+    #[serde(default)]
+    pub quota_window_kind: Option<QuotaWindowKind>,
     pub error_message: Option<String>,
     pub fully_idle: Option<bool>,
     pub model: Option<String>,
     pub client_kind: Option<ResumeClientKind>,
+    #[serde(default)]
+    pub execution_mode: Option<CodexExecutionMode>,
 }
 
 /// IPC 控制请求。
@@ -407,6 +861,8 @@ pub struct ControlRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_wait_mode: Option<QuotaWaitMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_execution_mode: Option<CodexExecutionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 
@@ -421,6 +877,7 @@ impl ControlRequest {
             process_id: None,
             flag: None,
             quota_wait_mode: None,
+            codex_execution_mode: None,
             detail: None,
         }
     }
@@ -528,26 +985,50 @@ pub fn parse_rfc3339(text: &str) -> Option<f64> {
     Some(parsed.timestamp() as f64 + f64::from(parsed.timestamp_subsec_nanos()) / 1e9)
 }
 
-/// 原子写入文件（先写临时文件再 rename，防止中断损坏）。
+/// 原子写入文件（先写临时文件并 fsync 刷盘，再通过原子替换防突然断电损坏）。
 pub fn write_atomically(path: &std::path::Path, data: &[u8]) -> AppResult<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp-{}-{}", std::process::id(), now() as u64));
+    tmp.push(format!(".tmp-{}-{}", std::process::id(), new_id()));
     let tmp = std::path::PathBuf::from(tmp);
-    std::fs::write(&tmp, data)?;
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        // Windows 下目标文件存在时 rename 可能失败，先覆盖再删临时文件
-        if path.exists() {
-            let _ = std::fs::copy(&tmp, path);
-            let _ = std::fs::remove_file(&tmp);
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain([0]).collect();
+        let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
             return Ok(());
         }
+        let err = std::io::Error::last_os_error();
         let _ = std::fs::remove_file(&tmp);
-        return Err(err.into());
+        Err(err.into())
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
 }
 
 /// 去除 Windows `\\?\` 长路径前缀。

@@ -1,7 +1,5 @@
 //! `agent-awake.exe` 轻量 CLI / Hook 入口 / MCP 服务器 / 计划任务触发器 / 诊断工具。
 
-use agent_awake::antigravity_monitor;
-use agent_awake::codex_monitor;
 use agent_awake::hooks::{self, HookClient, HookInstallState};
 use agent_awake::ipc::{default_pipe_path, ControlClient};
 use agent_awake::mcp::McpServer;
@@ -40,6 +38,8 @@ fn main() {
         "hold" => cmd_hold(&args[1..], &pipe),
         "resume" => cmd_resume(&args[1..], &pipe, json_mode),
         "resume-tick" => cmd_resume_tick(&args[1..], &pipe),
+        "uia-audit" => cmd_uia_audit(json_mode),
+        "logs" => cmd_logs(&args[1..], &pipe),
         "autostart" => cmd_autostart(&args[1..]),
         "scheduler" => cmd_scheduler(&args[1..]),
         "diag" => cmd_diag(),
@@ -196,15 +196,23 @@ fn cmd_pause(args: &[String], pipe: &str) {
 }
 
 fn cmd_hold(args: &[String], pipe: &str) {
-    let first = args.first().map(String::as_str).unwrap_or("60");
+    let first = args.first().map(String::as_str).unwrap_or("1h");
     let seconds = if first == "off" || first == "cancel" {
         None
     } else if first == "forever" {
         Some(0.0)
+    } else if let Some(h_str) = first.strip_suffix('h').or_else(|| first.strip_suffix('H')) {
+        match h_str.parse::<u32>() {
+            Ok(h) if (1..=24).contains(&h) => Some(f64::from(h) * 3600.0),
+            _ => {
+                eprintln!("小时数必须是 1–24 之间的整数，例如: agent-awake hold 3h");
+                std::process::exit(2);
+            }
+        }
     } else if let Ok(mins) = first.parse::<f64>() {
         Some((mins * 60.0).max(60.0))
     } else {
-        eprintln!("用法: agent-awake hold <分钟数|forever|off>");
+        eprintln!("用法: agent-awake hold <1-24>h | <分钟数> | off");
         std::process::exit(2);
     };
     let req = ControlRequest {
@@ -241,7 +249,7 @@ fn cmd_resume(args: &[String], pipe: &str, json_mode: bool) {
         "mode" => {
             let mode = match args.get(1).map(String::as_str) {
                 Some("energy" | "a" | "A") => QuotaWaitMode::EnergySaving,
-                Some("reliable" | "b" | "B") => QuotaWaitMode::ReliableResume,
+                Some("reliable" | "keep" | "b" | "B") => QuotaWaitMode::ReliableResume,
                 _ => {
                     eprintln!("用法: agent-awake resume mode energy|reliable");
                     std::process::exit(2);
@@ -257,6 +265,65 @@ fn cmd_resume(args: &[String], pipe: &str, json_mode: bool) {
             eprintln!(
                 "用法: agent-awake resume list|cancel|retry|enable|disable|mode energy|reliable"
             );
+            std::process::exit(2);
+        }
+    }
+}
+
+fn cmd_uia_audit(json_mode: bool) {
+    let backend = agent_awake::uia::WindowsUiaBackend;
+    match agent_awake::uia::write_uia_audit_report(&backend) {
+        Ok((report, path)) => {
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                print!("{}", agent_awake::uia::format_uia_audit_report(&report));
+                println!("报告已保存至: {}", path.display());
+            }
+        }
+        Err(err) => {
+            eprintln!("UIA 审计失败: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_logs(args: &[String], pipe: &str) {
+    let sub = args.first().map(String::as_str).unwrap_or("path");
+    match sub {
+        "path" => {
+            println!("{}", agent_awake::config::log_file_path().display());
+        }
+        "clear" => {
+            if !args.iter().any(|a| a == "--yes" || a == "-y") {
+                eprintln!("清除日志需要明确确认，请附加 --yes 参数：agent-awake logs clear --yes");
+                std::process::exit(2);
+            }
+            let client = ControlClient::new(pipe);
+            if let Ok(reply) = client.send(&ControlRequest::simple(ControlAction::ClearLogs)) {
+                if reply.ok {
+                    println!(
+                        "{}",
+                        reply
+                            .message
+                            .unwrap_or_else(|| "历史日志已清除。".to_string())
+                    );
+                    return;
+                }
+            }
+            match agent_awake::config::clear_all_logs() {
+                Ok(n) => println!("已清除 {n} 个日志文件（配置与任务状态均已保留）。"),
+                Err(e) => {
+                    eprintln!("清除日志失败: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => {
+            eprintln!("用法: agent-awake logs path | clear --yes");
             std::process::exit(2);
         }
     }
@@ -360,16 +427,8 @@ fn cmd_scheduler(args: &[String]) {
 }
 
 fn cmd_diag() {
-    println!("Agent Awake v{VERSION} 环境诊断报告");
+    println!("Agent Awake v{VERSION} 环境诊断报告（Desktop UIA 模式）");
     println!("==============================================");
-    println!(
-        "Codex CLI 探测：{:?}",
-        codex_monitor::discover_codex_binary(None)
-    );
-    println!(
-        "Antigravity CLI (agy) 探测：{:?}",
-        antigravity_monitor::discover_agy_binary(None)
-    );
     let cli = current_cli_path();
     println!(
         "Codex Hooks 状态：{:?}",
@@ -379,6 +438,9 @@ fn cmd_diag() {
         "Antigravity Hooks 状态：{:?}",
         hooks::status(&cli, HookClient::Antigravity, None)
     );
+    println!("\n--- Windows UIA 控件树快速审计 ---");
+    let report = agent_awake::uia::run_full_uia_audit(&agent_awake::uia::WindowsUiaBackend);
+    print!("{}", agent_awake::uia::format_uia_audit_report(&report));
     println!("\n{}", system::run_power_diagnostics());
 }
 
@@ -403,7 +465,7 @@ fn send_and_print(pipe: &str, req: &ControlRequest) {
 
 fn print_help() {
     println!(
-        "Agent Awake v{VERSION} — AI Agent 智能防睡眠与额度恢复自动续跑工具
+        "Agent Awake v{VERSION} — AI Agent 智能防睡眠与 Windows UIA 自动续跑工具
 
 用法：
   agent-awake status [--json] [--pipe PATH]
@@ -411,9 +473,11 @@ fn print_help() {
   agent-awake hook --agent codex|antigravity [--pipe PATH]
   agent-awake mcp [--pipe PATH]
   agent-awake pause on|off [--pipe PATH]
-  agent-awake hold <分钟数|forever|off> [--pipe PATH]
+  agent-awake hold <1-24>h|<分钟数>|off [--pipe PATH]
   agent-awake resume list|cancel|retry|enable|disable|mode energy|reliable [--pipe PATH]
   agent-awake resume-tick [--id ID] [--pipe PATH]
+  agent-awake uia-audit [--json]
+  agent-awake logs path|clear --yes [--pipe PATH]
   agent-awake autostart status|enable|disable
   agent-awake scheduler list|clear
   agent-awake diag

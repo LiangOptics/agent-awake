@@ -1,5 +1,6 @@
 //! 统一 UI 层入口：保留原 Win32 系统托盘与平台通知，并在新/旧主窗口间支持无缝切换与一键回退。
 
+pub mod dialogs;
 #[cfg(feature = "modern-ui")]
 pub mod gdiplus;
 #[cfg(feature = "legacy-ui")]
@@ -131,6 +132,24 @@ impl MainWindow {
             Self::Modern(w) => w.update(snap),
             #[cfg(feature = "legacy-ui")]
             Self::Legacy(w) => w.update(snap),
+        }
+    }
+
+    unsafe fn hwnd(&self) -> HWND {
+        match self {
+            #[cfg(feature = "modern-ui")]
+            Self::Modern(w) => w.hwnd(),
+            #[cfg(feature = "legacy-ui")]
+            Self::Legacy(w) => w.hwnd(),
+        }
+    }
+
+    unsafe fn notify_logs_cleared(&mut self) {
+        match self {
+            #[cfg(feature = "modern-ui")]
+            Self::Modern(w) => w.notify_logs_cleared(),
+            #[cfg(feature = "legacy-ui")]
+            Self::Legacy(_) => {}
         }
     }
 
@@ -309,12 +328,17 @@ unsafe fn handle_command(state: &mut TrayHostState, cmd: usize) {
             state.main_window.show_and_focus();
             return;
         }
-        CMD_HOLD_1H => {
+        CMD_HOLD_CUSTOM => {
             let snap = (state.snapshot_fn)();
             if snap.manual_hold_until.is_some() {
                 let _ = state.action_tx.send(UiAction::SetManualHold(None));
             } else {
-                let _ = state.action_tx.send(UiAction::SetManualHold(Some(3600.0)));
+                let parent = state.main_window.hwnd();
+                if let Some(hours) = dialogs::show_temp_hold_hours_dialog(parent) {
+                    let _ = state.action_tx.send(UiAction::SetTempHoldHours(hours));
+                } else {
+                    return;
+                }
             }
         }
         CMD_HOLD_CANCEL => {
@@ -358,6 +382,15 @@ unsafe fn handle_command(state: &mut TrayHostState, cmd: usize) {
             let _ = state.action_tx.send(UiAction::OpenLogFile);
             open_log_file_in_notepad();
         }
+        CMD_CLEAR_LOGS => {
+            let parent = state.main_window.hwnd();
+            if dialogs::show_clear_logs_confirm_dialog(parent) {
+                let _ = state.action_tx.send(UiAction::ClearLogs);
+                state.main_window.notify_logs_cleared();
+            } else {
+                return;
+            }
+        }
         CMD_EXIT => {
             let _ = state.action_tx.send(UiAction::Exit);
             PostQuitMessage(0);
@@ -365,8 +398,8 @@ unsafe fn handle_command(state: &mut TrayHostState, cmd: usize) {
         }
         _ => return,
     }
-    // 发送异步命令后安排一次 120ms 快速刷新，确保按钮反馈与最新状态毫秒级同步
-    SetTimer(state.tray_hwnd, TIMER_QUICK_REFRESH_ID, 120, None);
+    // 立即安排 50ms 快速刷新（同时 1000ms 主定时器兜底），确保主界面、右上角与托盘状态即时同步
+    SetTimer(state.tray_hwnd, TIMER_QUICK_REFRESH_ID, 50, None);
     refresh_ui(state);
 }
 

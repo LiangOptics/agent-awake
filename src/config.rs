@@ -1,6 +1,6 @@
 //! 配置持久化与自动轮转日志管理。
 
-use crate::models::{now, write_atomically, AppResult, QuotaWaitMode};
+use crate::models::{now, write_atomically, AppResult, CodexExecutionMode, QuotaWaitMode};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -21,21 +21,56 @@ pub struct AppConfig {
     pub approval_wait_timeout_secs: u64,
     /// 是否启用额度恢复自动续跑。
     pub auto_resume_enabled: bool,
-    /// 额度等待期间的睡眠策略（默认模式 A：节能模式）。
+    /// 睡眠策略（默认节能睡眠；切换到保持唤醒后立即禁止系统睡眠，允许息屏）。
     pub quota_wait_mode: QuotaWaitMode,
+    /// 运行模式（v0.2.1 统一为 Desktop UIA 自动续跑；保留字段并兼容旧配置迁移）。
+    pub codex_execution_mode: CodexExecutionMode,
+    /// 临时保持唤醒开始时间（Unix 秒，持久化用于重启恢复与诊断）。
+    #[serde(default)]
+    pub temp_hold_started_at: Option<f64>,
+    /// 临时保持唤醒绝对到期时间（Unix 秒，重启后严格按绝对时间计算剩余时长，绝不重置）。
+    #[serde(default)]
+    pub temp_hold_until: Option<f64>,
+    /// 开启临时保持唤醒前的睡眠策略（到期或提前取消后自动恢复）。
+    #[serde(default)]
+    pub temp_hold_prev_mode: Option<QuotaWaitMode>,
     /// 无法解析真实额度恢复时间时的默认重试间隔（秒），默认 900 秒（15 分钟）。
     pub fallback_retry_interval_secs: u64,
     /// 到达重置时间后的安全缓冲（秒），避免因时钟偏差过早重试。
     pub reset_safety_buffer_secs: u64,
+    /// 额度重置后附加的随机 Jitter 最小延迟（秒，默认 120 秒 = 2 分钟）。
+    pub quota_jitter_min_secs: u64,
+    /// 额度重置后附加的随机 Jitter 最大延迟（秒，默认 600 秒 = 10 分钟）。
+    pub quota_jitter_max_secs: u64,
+    /// Windows 睡眠/休眠唤醒后的最小静置稳定时间（秒，默认 30 秒）。
+    pub wake_stabilize_min_secs: u64,
+    /// Windows 睡眠/休眠唤醒后的最大静置稳定时间（秒，默认 60 秒）。
+    pub wake_stabilize_max_secs: u64,
+    /// UIA 动作执行后验证生成状态的最大观察时间（秒，默认 25 秒，范围 5–30 秒）。
+    pub startup_verify_timeout_secs: u64,
+    /// 等待解锁或窗口就绪的低频复查间隔（秒，默认 15 秒）。
+    pub writer_lock_poll_interval_secs: u64,
+    /// 保留历史配置兼容字段（v0.2.1 不再使用 CLI / Fork）。
+    pub desktop_lock_recheck_delay_secs: u64,
+    /// 保留历史配置兼容字段（v0.2.1 强制关闭 Fork，不再使用）。
+    pub allow_desktop_lock_fork: bool,
+    /// 自动注册 Windows 唤醒计划任务的最大时间跨度保护（秒，默认 86400 = 24 小时；超过则疑似周限额，告警且不写数天后唤醒计划）。
+    pub max_auto_wake_horizon_secs: u64,
+    /// 保留历史配置兼容字段（v0.2.1 禁止自动 Fork）。
+    pub allow_auto_fork: bool,
+    /// 保留历史配置兼容字段（禁止强杀桌面端）。
+    pub auto_takeover_desktop_sessions: bool,
+    /// 临时网络错误最大退避重试次数（默认 3 次：1 / 3 / 5 分钟）。
+    pub max_network_retries: u32,
     /// 单任务最大自动续跑重试次数。
     pub max_resume_retries: u32,
     /// 是否允许通过只读 ChatGPT 额度接口核查 Codex 重置时间（仅在遇到额度耗尽时按需调用，不轮询）。
     pub allow_codex_account_quota_check: bool,
     /// 是否启用 Windows 原生通知。
     pub notifications_enabled: bool,
-    /// 可选：手动指定 codex.exe 路径。
+    /// 可选：手动指定 codex.exe 路径（仅用于只读探测，不用于自动续跑）。
     pub codex_cli_path: Option<String>,
-    /// 可选：手动指定 agy.exe 路径。
+    /// 可选：手动指定 agy.exe 路径（仅用于只读探测，不用于自动续跑）。
     pub agy_cli_path: Option<String>,
     /// 后台状态扫描周期（毫秒），默认 2000ms（事件驱动为主，低频增量校核为辅）。
     pub monitor_poll_interval_ms: u64,
@@ -54,8 +89,24 @@ impl Default for AppConfig {
             approval_wait_timeout_secs: 1800,
             auto_resume_enabled: true,
             quota_wait_mode: QuotaWaitMode::EnergySaving,
+            codex_execution_mode: CodexExecutionMode::DesktopUia,
+            temp_hold_started_at: None,
+            temp_hold_until: None,
+            temp_hold_prev_mode: None,
             fallback_retry_interval_secs: 900,
             reset_safety_buffer_secs: 20,
+            quota_jitter_min_secs: 120,
+            quota_jitter_max_secs: 600,
+            wake_stabilize_min_secs: 30,
+            wake_stabilize_max_secs: 60,
+            startup_verify_timeout_secs: 25,
+            writer_lock_poll_interval_secs: 15,
+            desktop_lock_recheck_delay_secs: 20,
+            allow_desktop_lock_fork: false,
+            max_auto_wake_horizon_secs: 86_400,
+            allow_auto_fork: false,
+            auto_takeover_desktop_sessions: false,
+            max_network_retries: 3,
             max_resume_retries: 5,
             allow_codex_account_quota_check: true,
             notifications_enabled: true,
@@ -104,7 +155,19 @@ impl AppConfig {
         let Ok(bytes) = fs::read(path) else {
             return Self::default();
         };
-        serde_json::from_slice(&bytes).unwrap_or_default()
+        let mut cfg: Self = serde_json::from_slice(&bytes).unwrap_or_default();
+        // v0.2.1 兼容迁移：统一为 Desktop UIA 模式，彻底禁用 CLI 续跑与自动 Fork。
+        cfg.codex_execution_mode = CodexExecutionMode::DesktopUia;
+        cfg.allow_desktop_lock_fork = false;
+        cfg.allow_auto_fork = false;
+        cfg.auto_takeover_desktop_sessions = false;
+        if cfg.wake_stabilize_min_secs < 30 {
+            cfg.wake_stabilize_min_secs = 30;
+        }
+        if cfg.wake_stabilize_max_secs < cfg.wake_stabilize_min_secs {
+            cfg.wake_stabilize_max_secs = 60;
+        }
+        cfg
     }
 
     pub fn save(&self) -> AppResult<()> {
@@ -163,6 +226,131 @@ pub fn log_error(module: &str, message: &str) {
     log_line("ERROR", module, message);
 }
 
+/// 安全清空当前日志文件并删除所有已轮转的历史日志文件（保留全部配置、任务状态与数据目录）。
+/// 返回清理的文件数量；清理后自动重新初始化日志并写入一条新的清除操作审计日志。
+pub fn clear_all_logs() -> AppResult<usize> {
+    let dir = log_dir();
+    let current = log_file_path();
+    let logger = LOGGER.get_or_init(|| {
+        Mutex::new(RotatingLogger {
+            path: current.clone(),
+            max_bytes: 2 * 1024 * 1024,
+            keep_files: 3,
+        })
+    });
+    let mut guard = logger
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // 确保 logger 指向当前活跃日志目录（兼容测试中动态切换 AGENT_AWAKE_DATA_DIR）
+    guard.path = current.clone();
+    let cleared = clear_logs_locked(&dir, &current)?;
+    guard.write_entry(
+        "INFO",
+        "log",
+        &format!(
+            "用户已手动清除历史日志（共清理 {cleared} 个日志文件；任务状态、用户配置、会话标识、自动续跑计划与睡眠策略均已完整保留）"
+        ),
+    );
+    Ok(cleared)
+}
+
+/// 在指定日志目录执行安全清空（供隔离单元测试直接验证）。
+pub fn clear_logs_in_dir(dir: &Path, main_log_path: &Path) -> AppResult<usize> {
+    let cleared = clear_logs_locked(dir, main_log_path)?;
+    let logger = RotatingLogger {
+        path: main_log_path.to_path_buf(),
+        max_bytes: 2 * 1024 * 1024,
+        keep_files: 3,
+    };
+    logger.write_entry(
+        "INFO",
+        "log",
+        &format!(
+            "用户已手动清除历史日志（共清理 {cleared} 个日志文件；任务状态、用户配置、会话标识、自动续跑计划与睡眠策略均已完整保留）"
+        ),
+    );
+    Ok(cleared)
+}
+
+fn clear_logs_locked(dir: &Path, main_log_path: &Path) -> AppResult<usize> {
+    let mut cleared = 0usize;
+    fs::create_dir_all(dir)?;
+
+    let main_name = main_log_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("agent-awake.log");
+
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            // 仅清理日志目录内的日志文件与轮转文件，绝不删除 config.json / pending_resumes.json 或父目录
+            let is_main = name.eq_ignore_ascii_case(main_name);
+            let is_rotated = name.starts_with(&format!("{main_name}."));
+            let is_aux_log = name.ends_with(".log")
+                || name.contains(".log.")
+                || name.starts_with("resume-")
+                || name.starts_with("cli-unattended-")
+                || name.starts_with("uia-");
+
+            if is_main {
+                // 若文件被其他查看器（如 Notepad）以共享方式打开，截断清空比直接删除更安全
+                match OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&path)
+                {
+                    Ok(mut f) => {
+                        let _ = f.flush();
+                        cleared += 1;
+                    }
+                    Err(_) => {
+                        // 回退：重命名旧文件并重建空文件
+                        let stale =
+                            dir.join(format!("{main_name}.stale-{}", crate::models::new_id()));
+                        if fs::rename(&path, &stale).is_ok() {
+                            let _ = fs::remove_file(&stale);
+                            let _ = OpenOptions::new()
+                                .create(true)
+                                .write(true)
+                                .truncate(true)
+                                .open(&path);
+                            cleared += 1;
+                        }
+                    }
+                }
+            } else if (is_rotated || is_aux_log)
+                && (fs::remove_file(&path).is_ok()
+                    || OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&path)
+                        .is_ok())
+            {
+                cleared += 1;
+            }
+        }
+    }
+
+    // 确保主日志文件存在以便重新初始化写入
+    if !main_log_path.exists() {
+        let _ = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(main_log_path);
+    }
+
+    Ok(cleared)
+}
+
 impl RotatingLogger {
     fn write_entry(&self, level: &str, module: &str, message: &str) {
         if let Some(parent) = self.path.parent() {
@@ -179,7 +367,7 @@ impl RotatingLogger {
             .open(&self.path)
         {
             let ts = crate::models::format_local_time(now());
-            let clean = message.replace(['\r', '\n'], " ");
+            let clean = crate::system::redact_secrets(&message.replace(['\r', '\n'], " "));
             let _ = writeln!(file, "[{ts}] [{level}] [{module}] {clean}");
         }
     }

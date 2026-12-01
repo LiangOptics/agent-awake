@@ -8,14 +8,15 @@
 
 use agent_awake::antigravity_monitor::AntigravityMonitor;
 use agent_awake::codex_monitor::CodexRolloutMonitor;
-use agent_awake::config::{init_logger, log_info, log_warn, AppConfig};
+use agent_awake::config::{clear_all_logs, init_logger, log_error, log_info, log_warn, AppConfig};
 use agent_awake::hooks::{self, HookClient, HookInstallState};
 use agent_awake::ipc::{default_pipe_path, ControlServer};
 use agent_awake::models::*;
 use agent_awake::power::{self, FakePower, WakeEventTracker};
 use agent_awake::registry::TaskRegistry;
-use agent_awake::resume::{FakeResumeExecutor, ResumeManager, ResumeNotification};
+use agent_awake::resume::{AlwaysReadyQuotaChecker, ResumeManager, ResumeNotification};
 use agent_awake::scheduler::FakeScheduler;
+use agent_awake::uia::{write_uia_audit_report, MockUiaBackend};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -91,6 +92,12 @@ impl DaemonState {
             .process_due(now_ts, &cfg, &mut self.registry);
         self.emit_resume_notifications(notes);
         self.registry.tick(self.resume_mgr.records());
+        if self.registry.take_config_dirty() {
+            self.save_config();
+            let updated_cfg = self.registry.config.clone();
+            self.resume_mgr
+                .sync_schedules_for_mode(&updated_cfg, now_ts);
+        }
     }
 
     fn save_config(&self) {
@@ -156,7 +163,8 @@ impl DaemonState {
             }
             ControlAction::SetPauseGuard => {
                 let paused = req.flag.unwrap_or(!self.registry.power_paused);
-                self.registry.set_power_paused(paused);
+                self.registry
+                    .set_power_paused_with_pending(paused, self.resume_mgr.records());
                 let mut reply = ControlReply::ok(self.snapshot());
                 reply.message = Some(if paused {
                     "已暂停防睡眠保护。".to_string()
@@ -166,14 +174,28 @@ impl DaemonState {
                 reply
             }
             ControlAction::SetManualHold => {
-                self.registry.set_manual_hold(req.seconds);
-                let mut reply = ControlReply::ok(self.snapshot());
-                reply.message = Some(if req.seconds.is_some() {
-                    "已开启临时保持唤醒。".to_string()
-                } else {
-                    "已取消临时保持唤醒。".to_string()
-                });
-                reply
+                let res = self
+                    .registry
+                    .set_manual_hold_with_pending(req.seconds, self.resume_mgr.records());
+                match res {
+                    Ok(()) => {
+                        if self.registry.take_config_dirty() {
+                            self.save_config();
+                        }
+                        let mut reply = ControlReply::ok(self.snapshot());
+                        reply.message = Some(if req.seconds.is_some() {
+                            "已开启临时保持唤醒（仅阻止系统睡眠，允许息屏）。".to_string()
+                        } else {
+                            "已取消临时保持唤醒并恢复原睡眠策略。".to_string()
+                        });
+                        reply
+                    }
+                    Err(err) => {
+                        let mut reply = ControlReply::fail(err);
+                        reply.status = Some(self.snapshot());
+                        reply
+                    }
+                }
             }
             ControlAction::SetAutoResume => {
                 let enabled = req
@@ -186,26 +208,70 @@ impl DaemonState {
                 self.registry.reconcile_power(self.resume_mgr.records());
                 let mut reply = ControlReply::ok(self.snapshot());
                 reply.message = Some(if enabled {
-                    "已启用自动续跑。".to_string()
+                    "已启用 Desktop UIA 自动续跑。".to_string()
                 } else {
-                    "已关闭自动续跑。".to_string()
+                    "已关闭 Desktop UIA 自动续跑。".to_string()
                 });
+                reply
+            }
+            ControlAction::SetDesktopLockFork | ControlAction::SetCodexExecutionMode => {
+                // v0.2.1 统一为 Desktop UIA 自动续跑，不再支持 CLI 无人值守模式或自动 Fork
+                let mut reply = ControlReply::ok(self.snapshot());
+                reply.message = Some(
+                    "当前版本已统一为 Desktop UIA 自动续跑（不使用 CLI，不创建 Fork）。"
+                        .to_string(),
+                );
                 reply
             }
             ControlAction::SetQuotaWaitMode => {
                 if let Some(mode) = req.quota_wait_mode {
-                    self.registry.config.quota_wait_mode = mode;
-                    self.save_config();
-                    self.resume_mgr
-                        .sync_schedules_for_mode(&self.registry.config, now_ts);
-                    self.registry.reconcile_power(self.resume_mgr.records());
+                    match self
+                        .registry
+                        .set_sleep_policy(mode, self.resume_mgr.records())
+                    {
+                        Ok(()) => {
+                            if self.registry.take_config_dirty() {
+                                self.save_config();
+                            }
+                            self.resume_mgr
+                                .sync_schedules_for_mode(&self.registry.config, now_ts);
+                        }
+                        Err(err) => {
+                            let mut reply = ControlReply::fail(format!(
+                                "切换睡眠策略失败（已保留原有策略）：{err}"
+                            ));
+                            reply.status = Some(self.snapshot());
+                            return reply;
+                        }
+                    }
                 }
                 let mut reply = ControlReply::ok(self.snapshot());
                 reply.message = Some(format!(
-                    "已切换为：{}",
+                    "已切换睡眠策略为：{}",
                     self.registry.config.quota_wait_mode.label_zh()
                 ));
                 reply
+            }
+            ControlAction::ClearLogs => match clear_all_logs() {
+                Ok(n) => {
+                    let mut reply = ControlReply::ok(self.snapshot());
+                    reply.message = Some(format!(
+                        "已清除 {n} 个日志文件（任务状态、用户配置、会话标识、自动续跑计划与睡眠策略均已保留）。"
+                    ));
+                    reply
+                }
+                Err(err) => ControlReply::fail(format!("清除日志失败: {err}")),
+            },
+            ControlAction::UiaAudit => {
+                let backend = self.resume_mgr.uia_backend();
+                match write_uia_audit_report(backend.as_ref()) {
+                    Ok((_, path)) => {
+                        let mut reply = ControlReply::ok(self.snapshot());
+                        reply.message = Some(format!("UIA 审计报告已生成：{}", path.display()));
+                        reply
+                    }
+                    Err(err) => ControlReply::fail(err),
+                }
             }
             ControlAction::CancelPendingResumes => {
                 let n = self.resume_mgr.cancel_all();
@@ -305,17 +371,20 @@ fn main() {
             tmp_store,
             cli_exe.clone(),
             Arc::new(FakeScheduler::default()),
-            Arc::new(FakeResumeExecutor::default()),
+            Arc::new(MockUiaBackend::default()),
+            Arc::new(AlwaysReadyQuotaChecker),
         );
         mgr.skip_cwd_exists_check = true;
+        mgr.isolate_mutex = true;
         (
             TaskRegistry::new(Box::new(FakePower::default()), config.clone()),
             mgr,
         )
     } else {
         let mut mgr = ResumeManager::default_live(cli_exe.clone());
-        mgr.sync_schedules_for_mode(&config, now());
-        (TaskRegistry::new(power::native(), config.clone()), mgr)
+        let reg = TaskRegistry::new(power::native(), config.clone());
+        mgr.sync_schedules_for_mode(&reg.config, now());
+        (reg, mgr)
     };
 
     #[cfg(windows)]
@@ -387,6 +456,9 @@ fn main() {
                                 "power",
                                 &format!("检测到系统唤醒事件: {:?}", st.registry.last_wake_source),
                             );
+                            let wake_ts = st.registry.current_time();
+                            let cfg = st.registry.config.clone();
+                            st.resume_mgr.on_system_wake(wake_ts, &cfg);
                         }
                     }
                     st.tick_all();
@@ -474,10 +546,52 @@ fn main() {
                     match action {
                         UiAction::TogglePauseGuard => {
                             let next = !st.registry.power_paused;
-                            st.registry.set_power_paused(next);
+                            st.registry
+                                .set_power_paused_with_pending(next, st.resume_mgr.records());
                         }
                         UiAction::SetManualHold(secs) => {
-                            st.registry.set_manual_hold(secs);
+                            if let Err(err) = st
+                                .registry
+                                .set_manual_hold_with_pending(secs, st.resume_mgr.records())
+                            {
+                                st.emit_toast(
+                                    "临时保持唤醒失败".to_string(),
+                                    err,
+                                    true,
+                                    false,
+                                );
+                            } else if st.registry.take_config_dirty() {
+                                st.save_config();
+                            }
+                        }
+                        UiAction::SetTempHoldHours(hours) => {
+                            match st
+                                .registry
+                                .set_temp_hold_hours(hours, st.resume_mgr.records())
+                            {
+                                Ok(until) => {
+                                    if st.registry.take_config_dirty() {
+                                        st.save_config();
+                                    }
+                                    st.emit_toast(
+                                        "临时保持唤醒已开启".to_string(),
+                                        format!(
+                                            "将保持系统唤醒 {hours} 小时（预计 {} 结束，允许息屏）。",
+                                            format_local_time(until)
+                                        ),
+                                        false,
+                                        false,
+                                    );
+                                }
+                                Err(err) => {
+                                    st.emit_toast(
+                                        "临时保持唤醒失败".to_string(),
+                                        err,
+                                        true,
+                                        false,
+                                    );
+                                }
+                            }
                         }
                         UiAction::ToggleAutoResume => {
                             st.registry.config.auto_resume_enabled =
@@ -494,15 +608,34 @@ fn main() {
                         UiAction::RetryResumeNow => {
                             st.resume_mgr.request_retry_now(None, now_ts);
                             let cfg = st.registry.config.clone();
-                            let notes = st.resume_mgr.process_due(now_ts, &cfg, &mut st.registry);
+                            let notes = st.resume_mgr.process_due(
+                                now_ts,
+                                &cfg,
+                                &mut st.registry,
+                            );
                             st.emit_resume_notifications(notes);
                         }
                         UiAction::SetQuotaWaitMode(mode) => {
-                            st.registry.config.quota_wait_mode = mode;
-                            st.save_config();
-                            let cfg = st.registry.config.clone();
-                            st.resume_mgr.sync_schedules_for_mode(&cfg, now_ts);
-                            st.registry.reconcile_power(st.resume_mgr.records());
+                            match st
+                                .registry
+                                .set_sleep_policy(mode, st.resume_mgr.records())
+                            {
+                                Ok(()) => {
+                                    if st.registry.take_config_dirty() {
+                                        st.save_config();
+                                    }
+                                    let cfg = st.registry.config.clone();
+                                    st.resume_mgr.sync_schedules_for_mode(&cfg, now_ts);
+                                }
+                                Err(err) => {
+                                    st.emit_toast(
+                                        "Windows 电源请求失败".to_string(),
+                                        format!("切换睡眠策略失败（已保留原有策略）：{err}"),
+                                        true,
+                                        false,
+                                    );
+                                }
+                            }
                         }
                         UiAction::ToggleAutostart => {
                             let next = !win_ui::autostart::is_enabled();
@@ -511,9 +644,33 @@ fn main() {
                             }
                         }
                         UiAction::OpenLogFile => {}
+                        UiAction::ClearLogs => match clear_all_logs() {
+                            Ok(n) => {
+                                st.emit_toast(
+                                    "历史日志已清除".to_string(),
+                                    format!("已清理 {n} 个日志文件，任务状态、配置与策略均已保留。"),
+                                    false,
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                log_error("log", &format!("清除日志失败: {err}"));
+                                st.emit_toast(
+                                    "清除日志失败".to_string(),
+                                    err.to_string(),
+                                    true,
+                                    false,
+                                );
+                            }
+                        },
                         UiAction::PowerResumed => {
                             let cfg = st.registry.config.clone();
-                            let notes = st.resume_mgr.process_due(now_ts, &cfg, &mut st.registry);
+                            st.resume_mgr.on_system_wake(now_ts, &cfg);
+                            let notes = st.resume_mgr.process_due(
+                                now_ts,
+                                &cfg,
+                                &mut st.registry,
+                            );
                             st.emit_resume_notifications(notes);
                         }
                         UiAction::Exit => {
