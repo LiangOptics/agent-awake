@@ -397,9 +397,10 @@ pub fn overall_status_badge(snap: &StatusSnapshot) -> &'static str {
         EffectivePowerState::ResumeKeepAwake => "UIA 续跑 · 保持唤醒",
         EffectivePowerState::AutoIdle => {
             if snap.last_error.is_some()
-                || snap.pending_resumes.iter().any(|r| {
-                    r.status.is_attention_state() && r.status != ResumeStatus::WaitingForUnlock
-                })
+                || snap
+                    .pending_resumes
+                    .iter()
+                    .any(|r| r.status.is_hard_attention())
             {
                 "检测或续跑异常"
             } else if !active_pending_resumes(snap).is_empty() {
@@ -570,16 +571,37 @@ pub fn format_status_text(snap: &StatusSnapshot) -> String {
     if !pending.is_empty() {
         s.push_str("\r\n[UIA 待恢复任务列表]\r\n");
         for r in pending {
+            let title = r
+                .bound_session_title
+                .as_deref()
+                .or(r.target_session_title.as_deref())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(&r.minimal_context);
+            let proj = r.target_project_name.as_deref().unwrap_or("未知项目");
+            let bound_tag = if r.manual_binding_confirmed {
+                " [已手动绑定]"
+            } else {
+                ""
+            };
             s.push_str(&format!(
-                " - [{}] 会话 {} | {} ({}) | 预计：{} | 重试：{}/{}\r\n",
+                " - [{}] {} ({}) | 项目：{} | 会话：{} | ID：{}\r\n   状态：{} ({}) | 预计：{} | 复查：{} | 重试：{}/{}{}\r\n",
                 r.client.display_zh(),
+                title,
+                &r.id[..r.id.len().min(8)],
+                proj,
                 &r.session_id[..r.session_id.len().min(12)],
+                r.id,
                 r.status.label_zh(),
                 r.status.code_str(),
                 format_local_time(r.next_attempt_at),
+                r.uia_recheck_count,
                 r.retry_count,
-                r.max_retries
+                r.max_retries,
+                bound_tag
             ));
+            if let Some(v) = &r.last_verification_summary {
+                s.push_str(&format!("   核验：{v}\r\n"));
+            }
             if let Some(err) = &r.last_error {
                 s.push_str(&format!("   诊断：{err}\r\n"));
             }
@@ -608,11 +630,13 @@ pub fn render_fingerprint(snap: &StatusSnapshot) -> String {
         .iter()
         .map(|r| {
             format!(
-                "{}:{}:{}:{}",
+                "{}:{}:{}:{}:{}:{:?}",
                 r.id,
                 r.status.code_str(),
                 r.retry_count,
-                r.next_attempt_at as i64
+                r.uia_recheck_count,
+                r.next_attempt_at as i64,
+                r.bound_session_title
             )
         })
         .collect::<Vec<_>>()

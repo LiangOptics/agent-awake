@@ -1,6 +1,6 @@
 [package]
 name = "agent-awake"
-version = "0.2.1"
+version = "0.2.3"
 edition = "2021"
 license = "MIT"
 description = "AI Agent 智能防睡眠及额度恢复自动续跑工具（整合 Barista 与 Agent Power Guard，面向 OpenAI Codex 与 Google Antigravity）"
@@ -49,6 +49,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Power",
     "Win32_System_RemoteDesktop",
     "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Accessibility",

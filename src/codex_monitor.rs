@@ -12,11 +12,19 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// Codex 会话元数据（来自 `~/.codex/state_5.sqlite` 只读查询）。
+/// Codex 会话元数据（来自 `~/.codex/state_5.sqlite` 与 `.codex-global-state.json` 只读查询）。
 #[derive(Clone, Debug, Default)]
 pub struct CodexThreadMeta {
     pub session_id: String,
     pub cwd: String,
+    /// Codex Desktop 侧边栏与顶部真实显示的会话标题（`threads.name`）。
+    pub display_name: Option<String>,
+    /// `threads.title` 原始标题文本。
+    pub raw_title: Option<String>,
+    /// 所属项目名称（来自 `projects` / `project_roots` / `.codex-global-state.json` 或目录名）。
+    pub project_name: Option<String>,
+    /// 可用于 UIA 交叉核验的历史任务消息短指纹（脱敏、去除附件模板前缀）。
+    pub message_fingerprints: Vec<String>,
     pub sandbox_policy: Option<String>,
     pub approval_mode: Option<String>,
     pub model: Option<String>,
@@ -32,6 +40,95 @@ impl CodexThreadMeta {
     pub fn execution_mode(&self) -> CodexExecutionMode {
         CodexExecutionMode::infer_from_metadata(self.source.as_deref(), self.originator.as_deref())
     }
+
+    /// 返回最可靠的真实展示会话标题（绝不返回空字符串或无意义的“Files pasted”模板头）。
+    pub fn best_session_title(&self) -> Option<String> {
+        if let Some(name) = self
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(name.to_string());
+        }
+        if let Some(raw) = self.raw_title.as_deref() {
+            if let Some(clean) = extract_clean_title_from_raw(raw) {
+                return Some(clean);
+            }
+        }
+        None
+    }
+}
+
+/// 从 Codex `threads.title` / `preview` / `first_user_message` 提取干净的标题或任务指纹片段（剥离粘贴模板前缀与路径）。
+pub fn extract_clean_title_from_raw(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 处理 `# Files pasted by the user:\n\n## "# 真实标题 ...": C:\...` 格式
+    if let Some(idx) = trimmed.find("## \"") {
+        let rest = &trimmed[idx + 4..];
+        let body = rest.split("\":").next().unwrap_or(rest);
+        let first_line = body
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .trim_start_matches('#')
+            .trim();
+        let short: String = first_line.chars().take(60).collect();
+        if short.chars().count() >= 4 {
+            return Some(short);
+        }
+    }
+    let first_line = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|l| {
+            if l.is_empty() {
+                return false;
+            }
+            let bare = l.trim_start_matches('#').trim().to_ascii_lowercase();
+            !bare.starts_with("files pasted")
+                && !bare.starts_with("files mentioned by the user")
+                && !bare.starts_with("files pasted by the user")
+        })
+        .unwrap_or("")
+        .trim_start_matches('#')
+        .trim();
+    let short: String = first_line.chars().take(60).collect();
+    if short.chars().count() >= 4 {
+        Some(short)
+    } else {
+        None
+    }
+}
+
+/// 从原始用户/任务消息中提取多个简短、稳定、去敏的消息指纹短语（用于 UIA 消息区交叉校验）。
+pub fn extract_message_fingerprints(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let cleaned = system::redact_secrets(raw);
+    if let Some(t) = extract_clean_title_from_raw(&cleaned) {
+        // 按常见中文/英文标点切分，保留 4–28 字符的高区分度短语
+        for seg in t.split(['：', ':', '，', ',', '、', '—', '-', '（', '(', '）', ')']) {
+            let s = seg.trim().trim_matches('"').trim_matches('#').trim();
+            let char_len = s.chars().count();
+            if (4..=32).contains(&char_len)
+                && !s.to_ascii_lowercase().starts_with("codex 任务")
+                && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(s))
+            {
+                out.push(s.to_string());
+                if out.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        if out.is_empty() && t.chars().count() >= 4 {
+            out.push(t.chars().take(28).collect());
+        }
+    }
+    out
 }
 
 /// 单个 Rollout JSONL 文件的增量读取游标。
@@ -146,13 +243,15 @@ impl CodexRolloutMonitor {
                 if !cursor.is_internal_guardian {
                     if let (Some(sid), Some(open_ts)) = (&cursor.session_id, last_open_turn_time) {
                         if self.boot_time - last_event_ts < 900.0 && open_ts > 0.0 {
+                            let real_title = read_thread_meta(&self.codex_home, sid)
+                                .and_then(|m| m.best_session_title());
                             out.push(AgentEventPayload {
                                 agent: AgentKind::Codex,
                                 session_id: sid.clone(),
                                 event_name: "task_started".to_string(),
                                 state: Some(TaskState::RunningReasoning),
                                 source: DetectionSource::StructuredLog,
-                                title: None,
+                                title: real_title,
                                 cwd: cursor.cwd.clone(),
                                 detail: Some("检测到正在进行的 Codex 会话".to_string()),
                                 process_id: None,
@@ -205,7 +304,17 @@ impl CodexRolloutMonitor {
             }
             cursor.offset += read_n as u64;
             if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                if let Some(ev) = process_rollout_value(cursor, &val) {
+                if let Some(mut ev) = process_rollout_value(cursor, &val) {
+                    // 从源头持续刷新真实会话标题（应对 Codex 自动生成标题或用户改名），不把初始目录名当永久标题
+                    if matches!(ev.event_name.as_str(), "task_started" | "task_complete")
+                        || matches!(ev.state, Some(TaskState::QuotaExhausted))
+                    {
+                        if let Some(real_title) = read_thread_meta(&self.codex_home, &ev.session_id)
+                            .and_then(|m| m.best_session_title())
+                        {
+                            ev.title = Some(real_title);
+                        }
+                    }
                     out.push(ev);
                 }
             }
@@ -684,7 +793,7 @@ fn strip_ordinal_suffix(input: &str) -> String {
     tokens.join(" ")
 }
 
-/// 从 `~/.codex/state_5.sqlite` 以只读方式读取指定会话的权威工作目录、沙箱与审批策略。
+/// 从 `~/.codex/state_5.sqlite` 及 `.codex-global-state.json` 以只读方式读取指定会话的权威标题、项目、工作目录与消息指纹。
 pub fn read_thread_meta(codex_home: &Path, session_id: &str) -> Option<CodexThreadMeta> {
     #[cfg(windows)]
     {
@@ -696,14 +805,77 @@ pub fn read_thread_meta(codex_home: &Path, session_id: &str) -> Option<CodexThre
         }
         let db = codex_home.join("state_5.sqlite");
         let sql = format!(
-            "SELECT id, cwd, sandbox_policy, approval_mode, model, thread_source, updated_at, source, originator \
+            "SELECT id, cwd, sandbox_policy, approval_mode, model, thread_source, updated_at, source, originator, name, title, preview, project_id \
              FROM threads WHERE id = '{session_id}' LIMIT 1;"
         );
         let rows = system::winsqlite::query_rows(&db, &sql).ok()?;
         let row = rows.into_iter().next()?;
+        let cwd = strip_verbatim_prefix(row.get(1).and_then(|v| v.as_deref()).unwrap_or(""));
+        let display_name = row
+            .get(9)
+            .and_then(|v| v.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let raw_title = row
+            .get(10)
+            .and_then(|v| v.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let preview = row
+            .get(11)
+            .and_then(|v| v.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let project_id = row
+            .get(12)
+            .and_then(|v| v.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let project_name =
+            resolve_codex_project_name(codex_home, &db, session_id, project_id.as_deref(), &cwd);
+
+        let mut fingerprints = Vec::new();
+        for txt in [preview.as_deref(), raw_title.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            for fp in extract_message_fingerprints(txt) {
+                if !fingerprints
+                    .iter()
+                    .any(|x: &String| x.eq_ignore_ascii_case(&fp))
+                {
+                    fingerprints.push(fp);
+                }
+            }
+        }
+        if fingerprints.len() < 4 {
+            if let Some(rollout) = find_rollout_file_for_session(codex_home, session_id) {
+                for fp in extract_rollout_last_message_fingerprints(&rollout) {
+                    if !fingerprints
+                        .iter()
+                        .any(|x: &String| x.eq_ignore_ascii_case(&fp))
+                    {
+                        fingerprints.push(fp);
+                        if fingerprints.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         Some(CodexThreadMeta {
             session_id: row.first().and_then(|v| v.clone()).unwrap_or_default(),
-            cwd: strip_verbatim_prefix(row.get(1).and_then(|v| v.as_deref()).unwrap_or("")),
+            cwd,
+            display_name,
+            raw_title,
+            project_name,
+            message_fingerprints: fingerprints,
             sandbox_policy: row.get(2).and_then(|v| v.clone()),
             approval_mode: row.get(3).and_then(|v| v.clone()),
             model: row.get(4).and_then(|v| v.clone()),
@@ -722,6 +894,161 @@ pub fn read_thread_meta(codex_home: &Path, session_id: &str) -> Option<CodexThre
         let _ = (codex_home, session_id);
         None
     }
+}
+
+#[cfg(windows)]
+fn resolve_codex_project_name(
+    codex_home: &Path,
+    db: &Path,
+    session_id: &str,
+    project_id: Option<&str>,
+    cwd: &str,
+) -> Option<String> {
+    // 1. 优先按 threads.project_id 查询 projects 表
+    if let Some(pid) = project_id {
+        if pid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            let sql = format!("SELECT name FROM projects WHERE id = '{pid}' LIMIT 1;");
+            if let Ok(rows) = system::winsqlite::query_rows(db, &sql) {
+                if let Some(name) = rows
+                    .first()
+                    .and_then(|r| r.first())
+                    .and_then(|v| v.as_deref())
+                {
+                    let t = name.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 查询 .codex-global-state.json 中的 thread-project-assignments + local-projects
+    let gs_path = codex_home.join(".codex-global-state.json");
+    if let Ok(bytes) = fs::read(&gs_path) {
+        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(assign) = val
+                .get("thread-project-assignments")
+                .and_then(|m| m.get(session_id))
+                .and_then(|a| a.get("projectId"))
+                .and_then(Value::as_str)
+            {
+                if let Some(name) = val
+                    .get("local-projects")
+                    .and_then(|lp| lp.get(assign))
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    let t = name.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                }
+            }
+            // 按 rootPaths 匹配 cwd
+            let norm_cwd = cwd.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+            if !norm_cwd.is_empty() {
+                if let Some(lp) = val.get("local-projects").and_then(Value::as_object) {
+                    for proj in lp.values() {
+                        let roots = proj.get("rootPaths").and_then(Value::as_array);
+                        if let Some(arr) = roots {
+                            let matched = arr.iter().filter_map(Value::as_str).any(|rp| {
+                                let r = strip_verbatim_prefix(rp)
+                                    .trim_end_matches(['\\', '/'])
+                                    .to_ascii_lowercase();
+                                !r.is_empty()
+                                    && (norm_cwd == r
+                                        || norm_cwd.ends_with(&format!(
+                                            "\\{}",
+                                            r.rsplit('\\').next().unwrap_or("")
+                                        )))
+                            });
+                            if matched {
+                                if let Some(name) = proj.get("name").and_then(Value::as_str) {
+                                    let t = name.trim();
+                                    if !t.is_empty() {
+                                        return Some(t.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 回退到 projects + project_roots 路径匹配
+    if !cwd.trim().is_empty() {
+        let norm_cwd = cwd.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        if let Ok(rows) = system::winsqlite::query_rows(
+            db,
+            "SELECT p.name, r.path FROM projects p JOIN project_roots r ON p.id = r.project_id;",
+        ) {
+            for r in rows {
+                let pname = r.first().and_then(|v| v.as_deref()).unwrap_or("").trim();
+                let rpath =
+                    strip_verbatim_prefix(r.get(1).and_then(|v| v.as_deref()).unwrap_or(""))
+                        .trim_end_matches(['\\', '/'])
+                        .to_ascii_lowercase();
+                if !pname.is_empty() && !rpath.is_empty() && norm_cwd == rpath {
+                    return Some(pname.to_string());
+                }
+            }
+        }
+    }
+
+    // 4. 最后回退到工作目录名
+    let folder = cwd
+        .trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    (!folder.is_empty()).then(|| folder.to_string())
+}
+
+/// 从 rollout JSONL 末尾提取最近一条非空任务消息短指纹（脱敏，绝不保存完整敏感内容）。
+fn extract_rollout_last_message_fingerprints(rollout_path: &Path) -> Vec<String> {
+    let Ok(file) = File::open(rollout_path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut last_user_text: Option<String> = None;
+    for line in reader.lines().map_while(Result::ok) {
+        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let payload = val.get("payload").unwrap_or(&Value::Null);
+        let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
+        if ptype == "user_message" || ptype == "message" {
+            let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
+            if ptype == "user_message" || role == "user" {
+                let txt = payload
+                    .get("message")
+                    .or_else(|| payload.get("text"))
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        payload
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(|c| c.get("text"))
+                            .and_then(Value::as_str)
+                    });
+                if let Some(t) = txt.map(str::trim).filter(|s| s.chars().count() >= 6) {
+                    last_user_text = Some(t.to_string());
+                }
+            }
+        }
+    }
+    last_user_text
+        .as_deref()
+        .map(extract_message_fingerprints)
+        .unwrap_or_default()
 }
 
 /// 按需只读查询 ChatGPT 账户额度重置状态（仅用于确认额度是否恢复，绝不记录/修改/刷新 auth.json）。

@@ -1,17 +1,239 @@
-//! 交互用户会话锁屏检测与受保护剪贴板/单次 Enter 辅助模块。
+//! 交互用户会话锁屏检测、全局 UIA 操作互斥锁、用户操作防干扰检测与受保护剪贴板/单次 Enter 辅助模块。
 //!
 //! 严格安全限制：
-//! - 绝不尝试绕过 Windows 锁屏；
-//! - 绝不自动输入 Windows PIN / 密码；
-//! - 不因为显示器亮起就认为桌面已解锁，必须同时验证 WTS 会话锁状态与当前输入桌面名称；
+//! - 绝不尝试绕过 Windows 锁屏，绝不自动输入 Windows PIN / 密码；
+//! - 全局 UIA 操作互斥锁确保同一时间仅一个应用执行窗口前置/剪贴板/键盘操作；
+//! - 发送键盘/剪贴板输入前检查用户空闲时间与前台窗口句柄，发现焦点变化立即停止输入；
 //! - 剪贴板粘贴前必先备份原文本，且仅在粘贴后剪贴板仍等于本程序写入文本时才恢复。
 
+use crate::system::NamedMutexGuard;
 use crate::uia::types::SessionLockState;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const UIA_GLOBAL_MUTEX_NAME: &str = r"Local\AgentAwake_UIA_GlobalOp_Mutex";
+
+static IN_PROC_UIA_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// 跨线程 + 跨进程全局 UIA 操作互斥守卫（防止 Codex 与 Antigravity 同时抢占窗口、焦点与剪贴板）。
+pub struct UiaOperationGuard {
+    _os_mutex: Option<NamedMutexGuard>,
+}
+
+impl UiaOperationGuard {
+    pub fn try_acquire() -> Result<Self, String> {
+        if IN_PROC_UIA_BUSY
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(
+                "另一个 UIA 续跑操作正在执行中，为防桌面操作冲突已延后本轮执行".to_string(),
+            );
+        }
+        let os_mutex = NamedMutexGuard::try_acquire(UIA_GLOBAL_MUTEX_NAME, 0);
+        if os_mutex.is_none() {
+            IN_PROC_UIA_BUSY.store(false, Ordering::Release);
+            return Err(
+                "检测到其他 Agent Awake 进程正在持有全局 UIA 操作锁，已延后执行".to_string(),
+            );
+        }
+        Ok(Self {
+            _os_mutex: os_mutex,
+        })
+    }
+}
+
+impl Drop for UiaOperationGuard {
+    fn drop(&mut self) {
+        IN_PROC_UIA_BUSY.store(false, Ordering::Release);
+    }
+}
+
+/// 查询用户距离上次鼠标/键盘输入的空闲毫秒数（`GetLastInputInfo`）。
+#[cfg(windows)]
+pub fn user_idle_ms() -> Option<u32> {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    unsafe {
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if GetLastInputInfo(&mut info) == 0 {
+            return None;
+        }
+        let now_tick = GetTickCount();
+        Some(now_tick.wrapping_sub(info.dwTime))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn user_idle_ms() -> Option<u32> {
+    Some(60_000)
+}
+
+/// 判断用户是否在最近 `threshold_ms` 毫秒内主动操作过键鼠（用于避免抢占正在打字/点击的用户）。
+pub fn is_user_actively_interacting_ms(threshold_ms: u32) -> bool {
+    user_idle_ms().is_some_and(|idle| idle < threshold_ms)
+}
+
+/// 检查指定 HWND 当前是否为前台活动窗口（发送 Enter/粘贴前必须复核焦点未漂移）。
+#[cfg(windows)]
+pub fn is_foreground_window(hwnd: isize) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { GetForegroundWindow() == hwnd as HWND }
+}
+
+#[cfg(not(windows))]
+pub fn is_foreground_window(_hwnd: isize) -> bool {
+    true
+}
+
+/// 将目标窗口安全激活至前台（处理 Windows 11 后台进程前台锁限制，绝不绕过锁屏）。
+#[cfg(windows)]
+pub fn activate_window_foreground(hwnd: isize) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
+        IsIconic, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_RESTORE,
+    };
+
+    if hwnd == 0 {
+        return Err("目标窗口 HWND 为空".to_string());
+    }
+
+    let target = hwnd as HWND;
+    unsafe {
+        if IsIconic(target) != 0 {
+            ShowWindow(target, SW_RESTORE);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+
+        for attempt in 0..3 {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
+            if GetForegroundWindow() == target {
+                return Ok(());
+            }
+
+            let fg_hwnd = GetForegroundWindow();
+            let fg_tid = if !fg_hwnd.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(target, std::ptr::null_mut());
+            let cur_tid = GetCurrentThreadId();
+
+            let attached_fg =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
+
+            if attached_target {
+                let _ = AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+
+            if GetForegroundWindow() == target {
+                return Ok(());
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        }
+    }
+
+    if is_foreground_window(hwnd) {
+        Ok(())
+    } else {
+        Err("无法将目标窗口激活至前台（可能被 Windows 前台锁或全屏/系统窗口阻止），已安全中止自动输入".to_string())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn activate_window_foreground(_hwnd: isize) -> Result<(), String> {
+    Ok(())
+}
+
+/// 通过 Win32 `SendInput(KEYEVENTF_UNICODE)` 向已确认前台聚焦的输入框逐字键入 Unicode 文本。
+#[cfg(windows)]
+pub fn send_unicode_text(expected_hwnd: isize, text: &str) -> Result<(), String> {
+    if !is_foreground_window(expected_hwnd) {
+        return Err("键入 Unicode 文本前检测到前台窗口焦点已变化，立即中止输入".to_string());
+    }
+    if text.is_empty() {
+        return Ok(());
+    }
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    };
+
+    let mut inputs = Vec::with_capacity(text.encode_utf16().count() * 2);
+    for code_unit in text.encode_utf16() {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: code_unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: code_unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        )
+    };
+    if sent != inputs.len() as u32 {
+        return Err(format!(
+            "SendInput(KEYEVENTF_UNICODE) 未完整发送 ({sent}/{})",
+            inputs.len()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn send_unicode_text(_expected_hwnd: isize, _text: &str) -> Result<(), String> {
+    Ok(())
+}
 
 /// 检测当前 Windows 交互会话是否处于解锁状态。
 #[cfg(windows)]
 pub fn check_session_unlocked_windows() -> SessionLockState {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
     use windows_sys::Win32::System::RemoteDesktop::{
         WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
         WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
@@ -20,7 +242,6 @@ pub fn check_session_unlocked_windows() -> SessionLockState {
         CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
     };
 
-    // 1. 通过 WTSQuerySessionInformationW(WTSSessionInfoEx) 查询官方锁屏标志（Win8/10/11：0=LOCKED, 1=UNLOCKED）
     let mut wts_locked: Option<bool> = None;
     unsafe {
         let mut buf: *mut u16 = std::ptr::null_mut();
@@ -36,7 +257,6 @@ pub fn check_session_unlocked_windows() -> SessionLockState {
             let info = &*(buf as *const WTSINFOEXW);
             if info.Level == 1 {
                 let flags = info.Data.WTSInfoExLevel1.SessionFlags;
-                // Win8+ / Win11 语义：0 = WTS_SESSIONSTATE_LOCK，1 = WTS_SESSIONSTATE_UNLOCK
                 if flags == 0 {
                     wts_locked = Some(true);
                 } else if flags == 1 {
@@ -53,7 +273,6 @@ pub fn check_session_unlocked_windows() -> SessionLockState {
         };
     }
 
-    // 2. 通过 OpenInputDesktop + GetUserObjectInformationW(UOI_NAME) 验证当前活动输入桌面名称
     const DESKTOP_READOBJECTS: u32 = 0x0001;
     unsafe {
         let hdesk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
@@ -81,7 +300,6 @@ pub fn check_session_unlocked_windows() -> SessionLockState {
             &mut needed,
         );
         CloseDesktop(hdesk);
-        let _ = CloseHandle; // 保留导入兼容
 
         if ok == 0 {
             return SessionLockState::Unknown {
@@ -122,7 +340,6 @@ pub fn check_session_unlocked_windows() -> SessionLockState {
     }
 }
 
-/// 读取当前剪贴板中的 UTF-16 文本（若有）。
 #[cfg(windows)]
 fn read_clipboard_text() -> Option<String> {
     use windows_sys::Win32::System::DataExchange::{
@@ -158,7 +375,6 @@ fn read_clipboard_text() -> Option<String> {
     }
 }
 
-/// 向系统剪贴板写入 UTF-16 文本。
 #[cfg(windows)]
 fn write_clipboard_text(text: &str) -> Result<(), String> {
     use windows_sys::Win32::Foundation::GetLastError;
@@ -210,16 +426,26 @@ fn write_clipboard_text(text: &str) -> Result<(), String> {
     }
 }
 
-/// 仅用于已通过 UIA 聚焦确认的输入框：备份剪贴板 -> 写入目标文本 -> 发送单次 Ctrl+V -> 仅当剪贴板未被外部改写时恢复原内容。
+/// 仅用于已通过 UIA 聚焦确认的输入框：备份剪贴板 -> 检查前台焦点 -> 写入目标文本 -> 发送单次 Ctrl+V -> 仅当内容未变时恢复原剪贴板。
 #[cfg(windows)]
-pub fn guarded_clipboard_paste(text: &str) -> Result<(), String> {
+pub fn guarded_clipboard_paste(expected_hwnd: isize, text: &str) -> Result<(), String> {
+    if !is_foreground_window(expected_hwnd) {
+        return Err("粘贴前检测到前台窗口焦点已变化，立即中止输入以防干扰用户".to_string());
+    }
     let backup = read_clipboard_text();
     write_clipboard_text(text)?;
-    std::thread::sleep(std::time::Duration::from_millis(60));
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    if !is_foreground_window(expected_hwnd) {
+        if let Some(orig) = backup {
+            if read_clipboard_text().as_deref() == Some(text) {
+                let _ = write_clipboard_text(&orig);
+            }
+        }
+        return Err("发送 Ctrl+V 前焦点已漂移，已恢复剪贴板并中止输入".to_string());
+    }
     send_ctrl_v()?;
-    std::thread::sleep(std::time::Duration::from_millis(180));
+    std::thread::sleep(std::time::Duration::from_millis(200));
 
-    // 安全恢复条件：仅当剪贴板当前内容仍完全等于本程序刚写入的内容时才恢复备份
     if let Some(orig) = backup {
         if read_clipboard_text().as_deref() == Some(text) {
             let _ = write_clipboard_text(&orig);
@@ -229,11 +455,10 @@ pub fn guarded_clipboard_paste(text: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn guarded_clipboard_paste(_text: &str) -> Result<(), String> {
+pub fn guarded_clipboard_paste(_expected_hwnd: isize, _text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 向已聚焦的 UIA 输入框发送单次 Ctrl+V。
 #[cfg(windows)]
 fn send_ctrl_v() -> Result<(), String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -276,9 +501,12 @@ fn send_ctrl_v() -> Result<(), String> {
     Ok(())
 }
 
-/// 向已聚焦的 UIA 输入框发送单次 Enter（严禁重复发送）。
+/// 向已聚焦且前台窗口未漂移的 UIA 输入框发送单次 Enter（严禁重复发送）。
 #[cfg(windows)]
-pub fn send_single_enter() -> Result<(), String> {
+pub fn send_single_enter(expected_hwnd: isize) -> Result<(), String> {
+    if !is_foreground_window(expected_hwnd) {
+        return Err("发送 Enter 前检测到前台窗口焦点已变化，已立即中止发送".to_string());
+    }
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_RETURN,
     };
@@ -310,6 +538,6 @@ pub fn send_single_enter() -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn send_single_enter() -> Result<(), String> {
+pub fn send_single_enter(_expected_hwnd: isize) -> Result<(), String> {
     Ok(())
 }

@@ -326,15 +326,17 @@ fn clear_logs_locked(dir: &Path, main_log_path: &Path) -> AppResult<usize> {
                         }
                     }
                 }
-            } else if (is_rotated || is_aux_log)
-                && (fs::remove_file(&path).is_ok()
-                    || OpenOptions::new()
+            } else if is_rotated || is_aux_log {
+                let removed = fs::remove_file(&path).is_ok();
+                let truncated = !removed
+                    && OpenOptions::new()
                         .write(true)
                         .truncate(true)
                         .open(&path)
-                        .is_ok())
-            {
-                cleared += 1;
+                        .is_ok();
+                if removed || truncated {
+                    cleared += 1;
+                }
             }
         }
     }

@@ -43,7 +43,7 @@ Unlike generic "Always Awake" or mouse-jiggler tools:
 
 - **Precision Dual-Agent Task Detection**: Combines official lifecycle Hooks, structured rollout logs (`~/.codex/sessions/**/*.jsonl`), read-only Antigravity local state DB (`conversation_summaries.db` + `-wal` via Windows built-in `winsqlite3.dll`), process-creation fingerprints, and optional stdio MCP leases.
 - **Unified Windows Power Arbitration**: Uses native `PowerCreateRequest` / `PowerSetRequest` / `PowerClearRequest`. One agent finishing never clears the wake lock while another agent is still active.
-- **Quota-Exhaustion Desktop UIA Auto-Resume**: Detects quota exhaustion, saves minimal non-sensitive task context, schedules wake-to-run recovery (or holds awake in opt-in Mode B) with 2–10 minute reset jitter, 24-hour wake horizon protection, and 401/403/429 circuit breaking, then safely continues verified **Codex Desktop** and **Antigravity Desktop** sessions via native Windows COM UI Automation (UIA) without touching writer locks, killing apps, or clicking blind screen coordinates.
+- **Quota-Exhaustion Desktop UIA Auto-Resume**: Detects quota exhaustion, saves minimal non-sensitive task context, schedules wake-to-run recovery (or holds awake in opt-in Mode B) with 2–10 minute reset jitter, 24-hour wake horizon protection, and 401/403/429 circuit breaking, then safely navigates to and verifies **Codex Desktop** and **Antigravity Desktop** sessions (including `ComboBox` / `ProseMirror` rich editors) via native Windows COM UI Automation (UIA) with read-back verification and Send-button `InvokePattern` submission — without touching writer locks, killing apps, or clicking blind screen coordinates.
 - **Custom Temporary Wake Hold & Safe Log Clearing**: Set a persistent 1–24 hour temporary system wake hold (still allowing display turn-off) with live countdown and automatic policy restoration, and clear rotated logs in one click with a confirmation dialog while preserving all settings and active tasks.
 - **Modern Native Windows 11 UI + System Tray**: Pure Rust Win32 + DWM + GDI+ interface (~1.2 MB executable, ~13 MB tray memory, 0% idle CPU) with dark & light themes, pastel frosted-glass agent cards, synchronized sleep policy controls, and a `--legacy-ui` fallback.
 - **Zero Bloat & Local-Only Security**: No Electron, no WebView2, no Python/Node runtime, zero network ports, zero telemetry, and current-user SDDL Named Pipe isolation.
@@ -91,20 +91,20 @@ Google Antigravity (Hooks + DB + MCP) ──┘       (30s grace, PID        (Po
 | Client | Task Detection & Anti-Sleep | Quota-Recovery Auto-Resume | Notes |
 |---|---|---|---|
 | **OpenAI Codex Desktop** | Supported (Hooks + shared rollout logs) | Supported (**Native Windows UIA**) | Multi-factor target window & session verification, unambiguous `Continue` invocation, and 5–30s generation verification; never kills Desktop or modifies writer locks |
-| **OpenAI Codex CLI** | Supported (Hooks + rollout logs) | Detection & wake tracking | v0.2.1 unifies auto-resume on native Desktop UIA (no unattended CLI fork/resume) |
-| **Google Antigravity Desktop** | Supported (Hooks + `conversation_summaries.db` + `-wal`) | Supported (**Native Windows UIA**) | Verifies target window & session via Windows UIA accessibility tree; pauses cleanly into `WAITING_FOR_UNLOCK` if the screen is locked |
+| **OpenAI Codex CLI** | Supported (Hooks + rollout logs) | Detection & wake tracking | Unifies auto-resume on native Desktop UIA (no unattended CLI fork/resume) |
+| **Google Antigravity Desktop** | Supported (Hooks + `conversation_summaries.db` + `-wal`) | Supported (**Native Windows UIA**) | Detects `ComboBox` (`Message input`) and `Cancel (Ctrl+D)` stop state via Windows UIA; pauses cleanly into `WAITING_FOR_UNLOCK` if the screen is locked |
 | **Google Antigravity CLI (`agy`)** | Supported (Hooks + local DB) | Detection & wake tracking | Never passes `--dangerously-skip-permissions` |
 
 ---
 
 ## Download & Installation
 
-### Option A: Windows x64 Portable (Recommended for v0.2.1)
+### Option A: Windows x64 Portable (Recommended for v0.2.3)
 
-1. Download `Agent-Awake-v0.2.1-windows-x64-portable.zip` and `SHA256SUMS.txt` from the [GitHub Releases](../../releases) page.
+1. Download `Agent-Awake-v0.2.3-windows-x64-portable.zip` and `SHA256SUMS.txt` from the [GitHub Releases](../../releases) page.
 2. Verify the SHA-256 checksum in PowerShell:
    ```powershell
-   Get-FileHash .\Agent-Awake-v0.2.1-windows-x64-portable.zip -Algorithm SHA256
+   Get-FileHash .\Agent-Awake-v0.2.3-windows-x64-portable.zip -Algorithm SHA256
    ```
 3. Extract the archive and run `agent-awake-app.exe`.
 
@@ -205,7 +205,7 @@ agent-awake status [--json]
 agent-awake hooks status|install|repair|uninstall [--agent codex|antigravity|all]
 agent-awake pause on|off
 agent-awake hold <1-24>h|<minutes>|off
-agent-awake resume list|cancel|retry|enable|disable|mode energy|reliable
+agent-awake resume list|cancel [--id ID]|locate --id ID|bind --id ID [--yes]|retry [--id ID]|enable|disable|mode energy|reliable
 agent-awake uia-audit [--json]
 agent-awake logs path|clear --yes
 agent-awake autostart status|enable|disable

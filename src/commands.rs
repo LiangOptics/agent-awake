@@ -12,7 +12,11 @@ pub enum UiAction {
     SetTempHoldHours(u32),
     ToggleAutoResume,
     CancelPendingResumes,
+    CancelSingleResume(String),
     RetryResumeNow,
+    RetrySingleResume(String),
+    LocateTargetSession(String),
+    BindCurrentSession(String),
     SetQuotaWaitMode(QuotaWaitMode),
     ToggleAutostart,
     OpenLogFile,
@@ -51,6 +55,7 @@ pub const CMD_OPEN_LOG: usize = 1011;
 pub const CMD_EXIT: usize = 1012;
 pub const CMD_TOGGLE_MODE_AB: usize = 1013;
 pub const CMD_CLEAR_LOGS: usize = 1017;
+pub const CMD_MANAGE_PENDING: usize = 1018;
 
 /// 安全打开日志文件（确保目录和文件存在，避免记事本报错）。
 pub fn open_log_file_in_notepad() {

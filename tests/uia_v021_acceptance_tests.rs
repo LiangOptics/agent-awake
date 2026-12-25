@@ -43,6 +43,7 @@ fn node(
         }
         .to_string(),
         value: value.map(String::from),
+        bounds: Default::default(),
         is_enabled: enabled,
         is_offscreen: false,
         has_invoke: ct == UiaControlType::Button,
@@ -50,6 +51,11 @@ fn node(
         value_read_only: ct != UiaControlType::Edit,
         has_text: matches!(ct, UiaControlType::Edit | UiaControlType::Document),
         has_legacy: true,
+        has_selection_item: false,
+        is_selected: false,
+        has_expand_collapse: false,
+        is_expanded: None,
+        has_scroll_item: false,
     }
 }
 
@@ -70,7 +76,7 @@ fn codex_win(
             "0.4",
             3,
             UiaControlType::Edit,
-            "Message Codex",
+            "和 Codex 一起工作",
             input_val,
             true,
         ),
@@ -84,12 +90,15 @@ fn codex_win(
     UiaWindowSnapshot {
         hwnd,
         process_id: 17984,
+        process_creation_time: Some("133000000000000000".into()),
         process_name: "ChatGPT.exe".to_string(),
         executable_path:
             r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe"
                 .to_string(),
-        window_title: format!("Codex — {session_title}"),
+        package_family_name: Some("OpenAI.Codex_2p2nqsd0c76g0".into()),
+        window_title: "ChatGPT".to_string(),
         class_name: "Chrome_WidgetWin_1".to_string(),
+        bounds: Default::default(),
         is_minimized: false,
         accessibility_tree_exposed: exposed,
         nodes,
@@ -133,11 +142,14 @@ fn agy_win(
     UiaWindowSnapshot {
         hwnd,
         process_id: 27928,
+        process_creation_time: Some("133000000000000001".into()),
         process_name: "Antigravity.exe".to_string(),
-        executable_path: r"C:\Users\user\AppData\Local\Programs\antigravity\Antigravity.exe"
+        executable_path: r"C:\Users\Demo\AppData\Local\Programs\antigravity\Antigravity.exe"
             .to_string(),
+        package_family_name: None,
         window_title: format!("Antigravity — {session_title}"),
         class_name: "Chrome_WidgetWin_1".to_string(),
+        bounds: Default::default(),
         is_minimized: false,
         accessibility_tree_exposed: true,
         nodes,
@@ -196,11 +208,18 @@ fn make_pending(client: ResumeClientKind, title: &str, cwd: &str, due_at: f64) -
         target_window_title: None,
         target_session_title: Some(title.into()),
         target_task_fingerprint: Some(folder.clone()),
-        target_keywords: vec![folder],
+        target_keywords: vec![folder.clone()],
         last_observed_ui_state: None,
         uia_action_dispatched: false,
         uia_dispatched_at: None,
         uia_last_transition_at: None,
+        target_project_name: Some(folder),
+        target_message_fingerprints: Vec::new(),
+        last_active_at: Some(due_at - 600.0),
+        uia_recheck_count: 0,
+        manual_binding_confirmed: false,
+        bound_session_title: None,
+        last_verification_summary: None,
     }
 }
 
@@ -236,6 +255,8 @@ fn new_test_env(
     );
     mgr.isolate_mutex = true;
     mgr.skip_cwd_exists_check = true;
+    mgr.post_switch_wait_ms = 0;
+    mgr.disable_live_metadata_enrich = true;
     (clock, power, reg, uia, mgr, dir)
 }
 
@@ -258,7 +279,7 @@ fn uia_01_02_codex_and_antigravity_control_tree_audit() {
     *uia.agy_windows.lock().unwrap() = vec![agy_win(
         0x2001,
         "Research Pipeline",
-        "WoolReader",
+        "DemoRepo",
         Some("重试"),
         None,
         Some(""),
@@ -303,7 +324,7 @@ fn uia_03_04_06_continue_button_invoke_and_verify_generation() {
 
     let cfg = reg.config.clone();
     mgr.process_due(t0, &cfg, &mut reg);
-    assert_eq!(mgr.records()[0].status, ResumeStatus::VerifyGeneration);
+    assert_eq!(mgr.records()[0].status, ResumeStatus::VerifyingGeneration);
     assert_eq!(
         uia.recorded_actions(),
         vec![MockUiaAction::InvokeButton {
@@ -351,7 +372,7 @@ fn uia_05_input_fallback_empty_vs_nonempty_draft() {
     ));
     let cfg = reg.config.clone();
     mgr.process_due(t0, &cfg, &mut reg);
-    assert_eq!(mgr.records()[0].status, ResumeStatus::ManualIntervention);
+    assert_eq!(mgr.records()[0].status, ResumeStatus::WaitingForUser);
     assert_eq!(uia.action_count(), 0, "严禁覆盖用户输入");
 
     // 情况 B：清空输入框且无 Continue 按钮 -> 自动输入“继续”并发送单次 Enter
@@ -365,7 +386,7 @@ fn uia_05_input_fallback_empty_vs_nonempty_draft() {
     )];
     mgr.request_retry_now(None, t0 + 10.0);
     mgr.process_due(t0 + 10.0, &cfg, &mut reg);
-    assert_eq!(mgr.records()[0].status, ResumeStatus::VerifyGeneration);
+    assert_eq!(mgr.records()[0].status, ResumeStatus::VerifyingGeneration);
     assert_eq!(
         uia.recorded_actions(),
         vec![MockUiaAction::SubmitInput {
@@ -442,7 +463,7 @@ fn uia_07_lock_screen_enters_waiting_for_unlock_and_resumes_after_unlock() {
         desktop_name: "Default".into(),
     };
     mgr.process_due(t0 + 15.0, &cfg, &mut reg);
-    assert_eq!(mgr.records()[0].status, ResumeStatus::VerifyGeneration);
+    assert_eq!(mgr.records()[0].status, ResumeStatus::VerifyingGeneration);
     assert_eq!(uia.action_count(), 1);
 
     let _ = std::fs::remove_dir_all(dir);
@@ -482,7 +503,7 @@ fn uia_08_multiple_ambiguous_sessions_prevent_wrong_session_send() {
 
     let cfg = reg.config.clone();
     mgr.process_due(t0, &cfg, &mut reg);
-    assert_eq!(mgr.records()[0].status, ResumeStatus::TargetUnverified);
+    assert_eq!(mgr.records()[0].status, ResumeStatus::WaitingForUser);
     assert_eq!(uia.action_count(), 0, "多候选歧义时绝对禁止发送任何内容");
 
     let _ = std::fs::remove_dir_all(dir);
@@ -508,11 +529,11 @@ fn uia_09_unexposed_tree_or_read_error_never_blind_inputs() {
     assert_eq!(mgr.records()[0].status, ResumeStatus::UiaUnsupported);
     assert_eq!(uia.action_count(), 0);
 
-    // 情况 B：COM UIA 读取失败 -> MANUAL_INTERVENTION，严禁盲目输入或回退 CLI
+    // 情况 B：COM UIA 读取失败 -> UIA_UNSUPPORTED，严禁盲目输入或回退 CLI
     *uia.fail_inspect.lock().unwrap() = Some("COM UIA 0x80040201".into());
     mgr.request_retry_now(None, t0 + 10.0);
     mgr.process_due(t0 + 10.0, &cfg, &mut reg);
-    assert_eq!(mgr.records()[0].status, ResumeStatus::ManualIntervention);
+    assert_eq!(mgr.records()[0].status, ResumeStatus::UiaUnsupported);
     assert_eq!(uia.action_count(), 0);
 
     let _ = std::fs::remove_dir_all(dir);
@@ -542,7 +563,7 @@ fn uia_10_never_resends_continue_when_response_is_slow() {
 
     let cfg = reg.config.clone();
     mgr.process_due(t0, &cfg, &mut reg);
-    assert_eq!(mgr.records()[0].status, ResumeStatus::VerifyGeneration);
+    assert_eq!(mgr.records()[0].status, ResumeStatus::VerifyingGeneration);
     assert_eq!(uia.action_count(), 1);
 
     // 在 5–25s 观察期内多次轮询，绝不能再次点击或发送“继续”

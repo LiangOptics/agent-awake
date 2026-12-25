@@ -5,6 +5,26 @@ All notable changes to **Agent Awake** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-25
+
+### Added
+- **Four-State Session Identity Verification & App Disambiguation**:
+  - Added strict four-state field verification (`MATCHED` / `MISMATCHED` / `UNAVAILABLE` / `AMBIGUOUS`), full candidate top-level window enumeration, and MSIX package-family verification (`OpenAI.Codex_*` vs `OpenAI.ChatGPT-Desktop_*`) so Codex Desktop is never confused with plain ChatGPT Desktop or IME helper windows.
+- **Active Sidebar Session Navigation & Multi-Task Recovery Controls**:
+  - Added automatic sidebar/project expansion, search-box navigation, finite read-only local UIA rechecks (up to 3), global UIA operation mutex, and independent per-task management (`resume locate --id`, `resume bind --id`, `resume cancel --id`, `resume retry --id`).
+- **Reliable Rich-Editor Auto-Send Closed Loop (`ProseMirror` / `Lexical`)**:
+  - Added controlled Windows 11 foreground window activation (`AllowSetForegroundWindow` + temporary `AttachThreadInput`) for background tray daemons, layered input writing (guarded clipboard paste / `KEYEVENTF_UNICODE` / `ValuePattern::SetValue`) with mandatory read-back verification, and enabled Send-button `InvokePattern` submission (single `Enter` fallback only when needed).
+- **Google Antigravity Native UIA Support**:
+  - Added `UiaControlType::ComboBox` (`50003`) detection for Antigravity's `Message input`, stop-button recognition for `Cancel (Ctrl+D)` (`agy-stop-button`), and authoritative active session/project extraction from `Conversation:` / `Project:` breadcrumbs.
+- **Expanded Acceptance Test Suites**:
+  - Added `tests/uia_v022_navigation_acceptance_tests.rs` and `tests/uia_v023_autosend_acceptance_tests.rs` (52 total passing tests).
+
+### Fixed
+- Fixed false `generating=true` detection caused by historical message text, sidebar buttons, or quota notices when an idle composer and Send button are present.
+- Fixed active session title extraction via `Document(RootWebArea)`, filtering speaker labels (`你说：` / `ChatGPT 说：`), generic labels (`最近` / `Conversation Log`), and pasted-file template headers (`Files mentioned by the user:`).
+- Fixed false `ThreadID=MISMATCHED` caused by random UUIDs inside long chat prose, long-thread node truncation (`max_nodes` raised to `2500` with lightweight descendant fallback), and DOM path drift via semantic re-location (`resolve_target_element`).
+- Fixed manual retries being deferred by the 2-second user-interaction guard triggered by the user's own click.
+
 ## [0.2.1] - 2026-12-01
 
 ### Added

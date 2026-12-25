@@ -413,7 +413,7 @@ impl ResumeErrorClass {
     }
 }
 
-/// 待续跑任务状态（原生 Windows UIA 自动续跑完整状态机，兼容旧版持久化 JSON 别名）。
+/// 待续跑任务状态（原生 Windows UIA 主动寻路与四态核验完整状态机，兼容旧版持久化 JSON 别名）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResumeStatus {
@@ -425,84 +425,98 @@ pub enum ResumeStatus {
     SystemResume,
     /// 临时申请显示器亮屏准备 UIA 检测 (`WAITING_FOR_DISPLAY`)。
     WaitingForDisplay,
-    /// 检查交互用户会话与锁屏状态 (`CHECK_SESSION_UNLOCKED`)。
-    CheckSessionUnlocked,
-    /// 检测到系统处于锁屏状态，等待用户手动解锁 (`WAITING_FOR_UNLOCK`)。
-    WaitingForUnlock,
-    /// 通过进程与窗口重新定位目标应用窗口 (`FIND_TARGET_WINDOW`)。
-    FindTargetWindow,
-    /// 多重校验目标会话身份以防发错对话 (`VERIFY_TARGET_SESSION`)。
-    VerifyTargetSession,
-    /// 检查目标会话当前 UI 状态（是否生成中、额度提示、按钮、输入框）(`INSPECT_UI_STATE`)。
-    InspectUiState,
-    /// 查找可见且可用的 Continue / Retry 控件 (`FIND_CONTINUE_BUTTON`)。
-    FindContinueButton,
-    /// 执行单次 UIA Invoke 或受控输入框回退 (`INVOKE_CONTINUE`)。
-    InvokeContinue,
-    /// 动作执行后等待 5–30 秒通过 UIA 验证是否真正进入生成态 (`VERIFY_GENERATION`，兼容历史 `starting` / `resuming`)。
-    #[serde(alias = "starting", alias = "resuming")]
-    VerifyGeneration,
+    /// 枚举全部候选应用窗口并识别应用身份 (`FINDING_APPLICATION`)。
+    #[serde(alias = "check_session_unlocked", alias = "find_target_window")]
+    FindingApplication,
+    /// 通过 UIA 左侧栏、项目树与搜索框主动寻找目标会话 (`SEARCHING_TARGET_SESSION`)。
+    SearchingTargetSession,
+    /// 通过 UIA Invoke/SelectionItem 切换到目标会话并等待加载 (`SWITCHING_TARGET_SESSION`)。
+    SwitchingTargetSession,
+    /// 四态交叉核验目标会话身份 (`VERIFYING_TARGET_SESSION`)。
+    #[serde(alias = "verify_target_session")]
+    VerifyingTargetSession,
+    /// 已核验通过，检查界面控件状态并准备执行单次续跑 (`READY_TO_RESUME`)。
+    #[serde(alias = "inspect_ui_state", alias = "find_continue_button")]
+    ReadyToResume,
+    /// 已发出单次 UIA 继续按钮点击或受控输入框提交 (`RESUME_SENT`)。
+    #[serde(alias = "invoke_continue")]
+    ResumeSent,
+    /// 动作执行后等待 5–30 秒通过 UIA 核实是否进入生成态 (`VERIFYING_GENERATION`)。
+    #[serde(alias = "verify_generation", alias = "starting", alias = "resuming")]
+    VerifyingGeneration,
     /// UIA 已确认进入生成状态，任务运行中 (`RUNNING`)。
     Running,
-    /// 临时网络错误有限退避等待（1/3/5 分钟，最多 3 次）(`RETRY_WAIT`，兼容历史锁等待状态)。
+    /// 临时网络错误有限退避等待（1/3/5 分钟，最多 3 次）(`RETRY_WAIT`)。
     #[serde(alias = "waiting_for_writer_release", alias = "lock_status_unknown")]
     RetryWait,
-    /// UIA 识别到生成结束，已确认完成 (`COMPLETED`，兼容历史 `resumed`)。
+    /// UIA 识别到生成结束，已确认完成 (`COMPLETED`)。
     #[serde(alias = "resumed")]
     Completed,
     /// 目标桌面应用已自行继续生成，已跳过 (`ALREADY_RESUMED_BY_CLIENT`)。
     AlreadyResumedByClient,
-    /// 未找到目标应用窗口 (`TARGET_NOT_FOUND`)。
+    /// 检测到系统处于锁屏状态，等待用户手动解锁 (`WAITING_FOR_UNLOCK`)。
+    WaitingForUnlock,
+    /// 暂时未找到目标应用窗口（保留任务并有限只读复查）(`TARGET_NOT_FOUND`)。
     TargetNotFound,
-    /// 无法可靠确认目标会话或存在多个歧义候选，已禁止发送 (`TARGET_UNVERIFIED`)。
+    /// 暂时无法唯一确认目标会话（保留任务、禁止发送，有限只读复查后转入 WAITING_FOR_USER）(`TARGET_UNVERIFIED`)。
     TargetUnverified,
+    /// 达到复查上限或需用户手动选择/绑定目标会话 (`WAITING_FOR_USER`，兼容历史 `manual_intervention` / `manual_only`)。
+    #[serde(alias = "manual_intervention", alias = "manual_only")]
+    WaitingForUser,
     /// 目标应用界面未向 Windows UIA 暴露可用控件树 (`UIA_UNSUPPORTED`)。
     UiaUnsupported,
     /// UIA 状态检测或生成验证超时 (`UIA_TIMEOUT`)。
     UiaTimeout,
-    /// 自动续跑失败 (`RESUME_FAILED`，兼容历史 `failed`)。
+    /// 不可自动恢复的续跑失败 (`RESUME_FAILED`)。
     #[serde(alias = "failed")]
     ResumeFailed,
-    /// 需要人工处理/审批/熔断暂停 (`MANUAL_INTERVENTION`，兼容历史 `manual_only`)。
-    #[serde(alias = "manual_only")]
-    ManualIntervention,
-    /// 用户主动取消 (`CANCELLED`，兼容历史 `cancelled`)。
+    /// 用户主动取消 (`CANCELLED`)。
     #[serde(alias = "cancelled")]
     Canceled,
 }
 
 impl ResumeStatus {
-    /// 是否仍处于待处理/调度/执行中（非终态，需要保留状态与队列可见性）。
+    /// 是否仍处于待处理/调度/复查/执行中（非终态，保留队列可见性）。
     pub fn is_pending(self) -> bool {
         matches!(
             self,
             Self::WaitingReset
                 | Self::SystemResume
                 | Self::WaitingForDisplay
-                | Self::CheckSessionUnlocked
-                | Self::WaitingForUnlock
-                | Self::FindTargetWindow
-                | Self::VerifyTargetSession
-                | Self::InspectUiState
-                | Self::FindContinueButton
-                | Self::InvokeContinue
-                | Self::VerifyGeneration
+                | Self::FindingApplication
+                | Self::SearchingTargetSession
+                | Self::SwitchingTargetSession
+                | Self::VerifyingTargetSession
+                | Self::ReadyToResume
+                | Self::ResumeSent
+                | Self::VerifyingGeneration
                 | Self::Running
                 | Self::RetryWait
+                | Self::WaitingForUnlock
+                | Self::TargetNotFound
+                | Self::TargetUnverified
         )
     }
 
-    /// 是否处于需要关注或需人工处理的异常挂起态（需在主界面和托盘清晰提示）。
+    /// 是否处于需要用户关注、手动绑定或复查确认的状态（但绝不删除原待恢复任务）。
     pub fn is_attention_state(self) -> bool {
         matches!(
             self,
             Self::WaitingForUnlock
                 | Self::TargetNotFound
                 | Self::TargetUnverified
+                | Self::WaitingForUser
                 | Self::UiaUnsupported
                 | Self::UiaTimeout
                 | Self::ResumeFailed
-                | Self::ManualIntervention
+        )
+    }
+
+    /// 是否属于需要红灯告警的失败/等待用户介入态（短暂未确认的有限复查期间优先黄灯提醒）。
+    pub fn is_hard_attention(self) -> bool {
+        matches!(
+            self,
+            Self::WaitingForUser | Self::UiaUnsupported | Self::UiaTimeout | Self::ResumeFailed
         )
     }
 
@@ -512,13 +526,13 @@ impl ResumeStatus {
             self,
             Self::SystemResume
                 | Self::WaitingForDisplay
-                | Self::CheckSessionUnlocked
-                | Self::FindTargetWindow
-                | Self::VerifyTargetSession
-                | Self::InspectUiState
-                | Self::FindContinueButton
-                | Self::InvokeContinue
-                | Self::VerifyGeneration
+                | Self::FindingApplication
+                | Self::SearchingTargetSession
+                | Self::SwitchingTargetSession
+                | Self::VerifyingTargetSession
+                | Self::ReadyToResume
+                | Self::ResumeSent
+                | Self::VerifyingGeneration
                 | Self::Running
         )
     }
@@ -528,21 +542,26 @@ impl ResumeStatus {
         matches!(
             self,
             Self::WaitingForDisplay
-                | Self::CheckSessionUnlocked
-                | Self::FindTargetWindow
-                | Self::VerifyTargetSession
-                | Self::InspectUiState
-                | Self::FindContinueButton
-                | Self::InvokeContinue
-                | Self::VerifyGeneration
+                | Self::FindingApplication
+                | Self::SearchingTargetSession
+                | Self::SwitchingTargetSession
+                | Self::VerifyingTargetSession
+                | Self::ReadyToResume
+                | Self::ResumeSent
+                | Self::VerifyingGeneration
         )
     }
 
-    /// 是否处于等待调度/解锁/唤醒/退避重试的可推进状态。
+    /// 是否处于等待调度/解锁/有限只读复查的可推进状态。
     pub fn is_waiting_trigger(self) -> bool {
         matches!(
             self,
-            Self::WaitingReset | Self::SystemResume | Self::WaitingForUnlock | Self::RetryWait
+            Self::WaitingReset
+                | Self::SystemResume
+                | Self::WaitingForUnlock
+                | Self::TargetNotFound
+                | Self::TargetUnverified
+                | Self::RetryWait
         )
     }
 
@@ -552,24 +571,24 @@ impl ResumeStatus {
             Self::WaitingReset => "WAITING_FOR_RESET",
             Self::SystemResume => "SYSTEM_RESUME",
             Self::WaitingForDisplay => "WAITING_FOR_DISPLAY",
-            Self::CheckSessionUnlocked => "CHECK_SESSION_UNLOCKED",
-            Self::WaitingForUnlock => "WAITING_FOR_UNLOCK",
-            Self::FindTargetWindow => "FIND_TARGET_WINDOW",
-            Self::VerifyTargetSession => "VERIFY_TARGET_SESSION",
-            Self::InspectUiState => "INSPECT_UI_STATE",
-            Self::FindContinueButton => "FIND_CONTINUE_BUTTON",
-            Self::InvokeContinue => "INVOKE_CONTINUE",
-            Self::VerifyGeneration => "VERIFY_GENERATION",
+            Self::FindingApplication => "FINDING_APPLICATION",
+            Self::SearchingTargetSession => "SEARCHING_TARGET_SESSION",
+            Self::SwitchingTargetSession => "SWITCHING_TARGET_SESSION",
+            Self::VerifyingTargetSession => "VERIFYING_TARGET_SESSION",
+            Self::ReadyToResume => "READY_TO_RESUME",
+            Self::ResumeSent => "RESUME_SENT",
+            Self::VerifyingGeneration => "VERIFYING_GENERATION",
             Self::Running => "RUNNING",
             Self::RetryWait => "RETRY_WAIT",
             Self::Completed => "COMPLETED",
             Self::AlreadyResumedByClient => "ALREADY_RESUMED_BY_CLIENT",
+            Self::WaitingForUnlock => "WAITING_FOR_UNLOCK",
             Self::TargetNotFound => "TARGET_NOT_FOUND",
             Self::TargetUnverified => "TARGET_UNVERIFIED",
+            Self::WaitingForUser => "WAITING_FOR_USER",
             Self::UiaUnsupported => "UIA_UNSUPPORTED",
             Self::UiaTimeout => "UIA_TIMEOUT",
             Self::ResumeFailed => "RESUME_FAILED",
-            Self::ManualIntervention => "MANUAL_INTERVENTION",
             Self::Canceled => "CANCELLED",
         }
     }
@@ -579,24 +598,24 @@ impl ResumeStatus {
             Self::WaitingReset => "等待额度恢复",
             Self::SystemResume => "唤醒后系统稳定等待",
             Self::WaitingForDisplay => "等待显示器就绪",
-            Self::CheckSessionUnlocked => "检查桌面解锁状态",
-            Self::WaitingForUnlock => "等待用户解锁桌面",
-            Self::FindTargetWindow => "定位目标应用窗口",
-            Self::VerifyTargetSession => "核验目标会话身份",
-            Self::InspectUiState => "检查界面控件状态",
-            Self::FindContinueButton => "查找继续/重试按钮",
-            Self::InvokeContinue => "执行 UIA 续跑动作",
-            Self::VerifyGeneration => "验证是否进入生成中",
+            Self::FindingApplication => "定位目标应用窗口",
+            Self::SearchingTargetSession => "正在搜索目标会话",
+            Self::SwitchingTargetSession => "正在切换至目标会话",
+            Self::VerifyingTargetSession => "核验目标会话身份",
+            Self::ReadyToResume => "已就绪，准备续跑",
+            Self::ResumeSent => "已发送续跑指令",
+            Self::VerifyingGeneration => "验证是否进入生成中",
             Self::Running => "UIA 自动续跑运行中",
             Self::RetryWait => "等待有限网络重试",
             Self::Completed => "已完成",
             Self::AlreadyResumedByClient => "原应用已继续（已跳过）",
-            Self::TargetNotFound => "目标窗口未找到",
-            Self::TargetUnverified => "目标会话不匹配（已中止）",
+            Self::WaitingForUnlock => "等待用户解锁桌面",
+            Self::TargetNotFound => "暂未找到应用窗口（复查中）",
+            Self::TargetUnverified => "暂未确认目标会话（复查中）",
+            Self::WaitingForUser => "等待用户绑定或手动继续",
             Self::UiaUnsupported => "界面不支持 UIA（需手动）",
             Self::UiaTimeout => "UIA 续跑确认超时",
             Self::ResumeFailed => "自动续跑失败",
-            Self::ManualIntervention => "需人工手动继续",
             Self::Canceled => "已取消",
         }
     }
@@ -730,6 +749,27 @@ pub struct PendingResume {
     /// 最近一次状态转换时间戳（用于每状态超时保护）。
     #[serde(default)]
     pub uia_last_transition_at: Option<f64>,
+    /// 所属项目名称（从 Codex `projects`/`project_roots`、全局状态或工作目录提取）。
+    #[serde(default)]
+    pub target_project_name: Option<String>,
+    /// 可用于交叉核验的历史任务消息指纹（脱敏短句，不含敏感凭据）。
+    #[serde(default)]
+    pub target_message_fingerprints: Vec<String>,
+    /// 最后一次确认任务运行的时间戳。
+    #[serde(default)]
+    pub last_active_at: Option<f64>,
+    /// 暂时未找到或暂未确认目标会话时的有限本地只读 UIA 复查次数（达上限后进入 `WAITING_FOR_USER`）。
+    #[serde(default)]
+    pub uia_recheck_count: u32,
+    /// 用户是否已手动确认并绑定当前打开的目标会话。
+    #[serde(default)]
+    pub manual_binding_confirmed: bool,
+    /// 手动绑定时确认的当前会话标题。
+    #[serde(default)]
+    pub bound_session_title: Option<String>,
+    /// 最近一次四态身份核验与会话导航诊断摘要（供详情弹窗与日志展示）。
+    #[serde(default)]
+    pub last_verification_summary: Option<String>,
 }
 
 /// 系统托盘指示灯颜色。
@@ -809,7 +849,11 @@ pub enum ControlAction {
     SetQuotaWaitMode,
     SetCodexExecutionMode,
     CancelPendingResumes,
+    CancelSingleResume,
     RetryResumeNow,
+    LocateTargetSession,
+    InspectCurrentSession,
+    BindCurrentSession,
     TriggerResumeTick,
     ClearLogs,
     UiaAudit,

@@ -59,6 +59,7 @@ enum ButtonKind {
     ToggleWaitMode,
     OpenLog,
     ClearLogs,
+    ManagePending,
     CancelPending,
 }
 
@@ -189,8 +190,8 @@ pub struct ModernStatusWindow {
     hwnd: HWND,
 }
 
-#[allow(clippy::missing_safety_doc)]
 impl ModernStatusWindow {
+    #[allow(clippy::missing_safety_doc)]
     pub unsafe fn create(
         hinstance: HINSTANCE,
         tray_hwnd: HWND,
@@ -296,6 +297,7 @@ impl ModernStatusWindow {
         self.hwnd
     }
 
+    #[allow(clippy::missing_safety_doc)]
     pub unsafe fn notify_logs_cleared(&mut self) {
         let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut ModernCtx;
         if ptr.is_null() {
@@ -312,6 +314,7 @@ impl ModernStatusWindow {
         }
     }
 
+    #[allow(clippy::missing_safety_doc)]
     pub unsafe fn show_and_focus(&self) {
         if IsIconic(self.hwnd) != 0 {
             ShowWindow(self.hwnd, SW_RESTORE);
@@ -326,6 +329,7 @@ impl ModernStatusWindow {
         InvalidateRect(self.hwnd, std::ptr::null(), 0);
     }
 
+    #[allow(clippy::missing_safety_doc)]
     pub unsafe fn update(&mut self, snap: &StatusSnapshot) {
         let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut ModernCtx;
         if ptr.is_null() {
@@ -346,6 +350,7 @@ impl ModernStatusWindow {
         }
     }
 
+    #[allow(clippy::missing_safety_doc)]
     pub unsafe fn destroy(&mut self) {
         if !self.hwnd.is_null() {
             KillTimer(self.hwnd, TIMER_PULSE_ID);
@@ -423,6 +428,13 @@ unsafe fn handle_button_click(hwnd: HWND, ctx: &mut ModernCtx, kind: ButtonKind,
         }
         ButtonKind::ClearLogs => {
             SendMessageW(ctx.tray_hwnd, WM_COMMAND, CMD_CLEAR_LOGS, 0);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        ButtonKind::ManagePending => {
+            if !enabled {
+                return;
+            }
+            SendMessageW(ctx.tray_hwnd, WM_COMMAND, CMD_MANAGE_PENDING, 0);
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         ButtonKind::CancelPending => {
@@ -1282,14 +1294,50 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
     );
 
     if !pending.is_empty() {
-        let cancel_w = s(92.0);
-        let cancel_h = s(22.0);
+        let cancel_w = s(76.0);
+        let manage_w = s(84.0);
+        let btn_h = s(22.0);
         let cancel_rect = RectF::new(
             pad + content_w - s(16.0) - cancel_w,
             y + s(8.0),
             cancel_w,
-            cancel_h,
+            btn_h,
         );
+        let manage_rect = RectF::new(
+            cancel_rect.x - s(8.0) - manage_w,
+            y + s(8.0),
+            manage_w,
+            btn_h,
+        );
+
+        let m_bg = if ctx.hovered == Some(ButtonKind::ManagePending)
+            || ctx.pressed == Some(ButtonKind::ManagePending)
+        {
+            pal.blue_bg
+        } else {
+            pal.card_subtle_bg
+        };
+        c.draw_rounded_rect(
+            manage_rect,
+            s(6.0),
+            Some(m_bg),
+            Some((pal.blue_border, 1.0)),
+        );
+        c.draw_text(
+            "管理任务",
+            manage_rect,
+            s(11.0),
+            true,
+            pal.blue,
+            TextAlign::Center,
+            TextAlign::Center,
+        );
+        ctx.buttons.push(HitButton {
+            kind: ButtonKind::ManagePending,
+            rect: manage_rect,
+            enabled: true,
+        });
+
         let bg = if ctx.hovered == Some(ButtonKind::CancelPending)
             || ctx.pressed == Some(ButtonKind::CancelPending)
         {
@@ -1299,7 +1347,7 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
         };
         c.draw_rounded_rect(cancel_rect, s(6.0), Some(bg), Some((pal.red_border, 1.0)));
         c.draw_text(
-            "取消待恢复",
+            "取消全部",
             cancel_rect,
             s(11.0),
             false,
@@ -1380,23 +1428,18 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
             TextAlign::Near,
             TextAlign::Center,
         );
-        let pending_pill = format!(
-            "{} · {}",
-            first.client.display_zh(),
-            first.status.label_zh()
-        );
-        let is_err_pill = matches!(
-            first.status,
-            ResumeStatus::TargetNotFound
-                | ResumeStatus::TargetUnverified
-                | ResumeStatus::UiaUnsupported
-                | ResumeStatus::UiaTimeout
-                | ResumeStatus::ResumeFailed
-                | ResumeStatus::ManualIntervention
-        );
+        let first_title = first
+            .bound_session_title
+            .as_deref()
+            .or(first.target_session_title.as_deref())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(&first.minimal_context);
+        let short_t: String = first_title.chars().take(12).collect();
+        let pending_pill = format!("{} · {}", short_t, first.status.label_zh());
+        let is_err_pill = first.status.is_hard_attention();
         let is_running_pill = matches!(
             first.status,
-            ResumeStatus::Running | ResumeStatus::VerifyGeneration
+            ResumeStatus::Running | ResumeStatus::VerifyingGeneration | ResumeStatus::ResumeSent
         );
         let pill_style = if is_err_pill {
             BadgeStyle {

@@ -19,7 +19,7 @@ use agent_awake::scheduler::FakeScheduler;
 use agent_awake::uia::{write_uia_audit_report, MockUiaBackend};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -31,6 +31,7 @@ struct DaemonState {
     ephemeral: bool,
     cli_exe: PathBuf,
     app_exe: PathBuf,
+    snap_cache: Arc<RwLock<StatusSnapshot>>,
     #[cfg(windows)]
     toast_tx: Option<std::sync::mpsc::Sender<ToastMessage>>,
 }
@@ -85,6 +86,7 @@ impl DaemonState {
 
     fn tick_all(&mut self) {
         self.drain_and_enqueue_quota_events();
+        self.publish_snapshot();
         let now_ts = self.registry.current_time();
         let cfg = self.registry.config.clone();
         let notes = self
@@ -98,6 +100,7 @@ impl DaemonState {
             self.resume_mgr
                 .sync_schedules_for_mode(&updated_cfg, now_ts);
         }
+        self.publish_snapshot();
     }
 
     fn save_config(&self) {
@@ -108,6 +111,14 @@ impl DaemonState {
 
     fn snapshot(&self) -> StatusSnapshot {
         self.registry.snapshot(self.resume_mgr.records())
+    }
+
+    /// 将最新只读状态写入无阻塞快照缓存，保证 Win32 UI 线程绝不因后台 UIA/IO 持锁而无响应。
+    fn publish_snapshot(&self) {
+        let snap = self.snapshot();
+        if let Ok(mut w) = self.snap_cache.write() {
+            *w = snap;
+        }
     }
 
     fn handle_request(&mut self, req: ControlRequest, shutdown_flag: &AtomicBool) -> ControlReply {
@@ -280,6 +291,78 @@ impl DaemonState {
                 reply.message = Some(format!("已取消 {n} 个待恢复任务。"));
                 reply
             }
+            ControlAction::CancelSingleResume => {
+                let Some(tid) = req.id.as_deref() else {
+                    return ControlReply::fail("缺少待恢复任务 id");
+                };
+                if self.resume_mgr.cancel_one(tid) {
+                    self.registry.reconcile_power(self.resume_mgr.records());
+                    let mut reply = ControlReply::ok(self.snapshot());
+                    reply.message = Some(format!("已单独取消待恢复任务 {tid}。"));
+                    reply
+                } else {
+                    ControlReply::fail(format!("未找到可取消的待恢复任务: {tid}"))
+                }
+            }
+            ControlAction::LocateTargetSession => {
+                let Some(tid) = req.id.as_deref() else {
+                    return ControlReply::fail("缺少待恢复任务 id");
+                };
+                match self.resume_mgr.locate_target_session(tid, now_ts) {
+                    Ok(msg) => {
+                        let mut reply = ControlReply::ok(self.snapshot());
+                        reply.message = Some(msg);
+                        reply
+                    }
+                    Err(err) => {
+                        let mut reply = ControlReply::fail(err);
+                        reply.status = Some(self.snapshot());
+                        reply
+                    }
+                }
+            }
+            ControlAction::InspectCurrentSession => {
+                let client = req
+                    .id
+                    .as_deref()
+                    .and_then(|tid| {
+                        self.resume_mgr
+                            .records()
+                            .iter()
+                            .find(|r| r.id == tid || r.session_id == tid)
+                            .map(|r| r.client)
+                    })
+                    .unwrap_or(ResumeClientKind::Codex);
+                match self.resume_mgr.inspect_current_session(client) {
+                    Ok(cap) => {
+                        let mut reply = ControlReply::ok(self.snapshot());
+                        reply.message =
+                            Some(serde_json::to_string_pretty(&cap).unwrap_or_default());
+                        reply
+                    }
+                    Err(err) => ControlReply::fail(err),
+                }
+            }
+            ControlAction::BindCurrentSession => {
+                let Some(tid) = req.id.as_deref() else {
+                    return ControlReply::fail("缺少待恢复任务 id");
+                };
+                match self.resume_mgr.bind_current_session(tid, now_ts) {
+                    Ok(msg) => {
+                        let cfg = self.registry.config.clone();
+                        self.resume_mgr.sync_schedules_for_mode(&cfg, now_ts);
+                        self.registry.reconcile_power(self.resume_mgr.records());
+                        let mut reply = ControlReply::ok(self.snapshot());
+                        reply.message = Some(msg);
+                        reply
+                    }
+                    Err(err) => {
+                        let mut reply = ControlReply::fail(err);
+                        reply.status = Some(self.snapshot());
+                        reply
+                    }
+                }
+            }
             ControlAction::RetryResumeNow => {
                 let n = self.resume_mgr.request_retry_now(req.id.as_deref(), now_ts);
                 let cfg = self.registry.config.clone();
@@ -390,29 +473,44 @@ fn main() {
     #[cfg(windows)]
     let (toast_tx, toast_rx) = std::sync::mpsc::channel::<ToastMessage>();
 
+    let initial_snap = registry.snapshot(resume_mgr.records());
+    let snap_cache = Arc::new(RwLock::new(initial_snap));
+
     let mut initial_state = DaemonState {
         registry,
         resume_mgr,
         ephemeral,
         cli_exe,
         app_exe,
+        snap_cache: snap_cache.clone(),
         #[cfg(windows)]
         toast_tx: (!headless).then_some(toast_tx),
     };
     if !ephemeral {
         initial_state.refresh_hooks_status();
     }
+    initial_state.publish_snapshot();
     let shared = Arc::new(Mutex::new(initial_state));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
 
     let pipe_path = serve_pipe.unwrap_or_else(default_pipe_path);
     let ipc_shared = shared.clone();
+    let ipc_snap_cache = snap_cache.clone();
     let ipc_shutdown = shutdown_flag.clone();
     let server = match ControlServer::start(
         &pipe_path,
         Arc::new(move |req| {
+            if matches!(req.action, ControlAction::Status) {
+                let snap = ipc_snap_cache
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                return ControlReply::ok(snap);
+            }
             let mut st = ipc_shared.lock().unwrap_or_else(|e| e.into_inner());
-            st.handle_request(req, &ipc_shutdown)
+            let reply = st.handle_request(req, &ipc_shutdown);
+            st.publish_snapshot();
+            reply
         }),
     ) {
         Ok(s) => s,
@@ -510,6 +608,7 @@ fn main() {
                                 .sync_antigravity_official_active(&mapped, st.resume_mgr.records());
                         }
                         st.drain_and_enqueue_quota_events();
+                        st.publish_snapshot();
                     }
 
                     std::thread::sleep(Duration::from_millis(poll_ms));
@@ -605,6 +704,17 @@ fn main() {
                             st.resume_mgr.cancel_all();
                             st.registry.reconcile_power(st.resume_mgr.records());
                         }
+                        UiAction::CancelSingleResume(id) => {
+                            if st.resume_mgr.cancel_one(&id) {
+                                st.registry.reconcile_power(st.resume_mgr.records());
+                                st.emit_toast(
+                                    "已取消单个待恢复任务".to_string(),
+                                    "其余待恢复任务保持不变。".to_string(),
+                                    false,
+                                    false,
+                                );
+                            }
+                        }
                         UiAction::RetryResumeNow => {
                             st.resume_mgr.request_retry_now(None, now_ts);
                             let cfg = st.registry.config.clone();
@@ -614,6 +724,59 @@ fn main() {
                                 &mut st.registry,
                             );
                             st.emit_resume_notifications(notes);
+                        }
+                        UiAction::RetrySingleResume(id) => {
+                            st.resume_mgr.request_retry_now(Some(&id), now_ts);
+                            let cfg = st.registry.config.clone();
+                            let notes = st.resume_mgr.process_due(
+                                now_ts,
+                                &cfg,
+                                &mut st.registry,
+                            );
+                            st.emit_resume_notifications(notes);
+                        }
+                        UiAction::LocateTargetSession(id) => {
+                            match st.resume_mgr.locate_target_session(&id, now_ts) {
+                                Ok(msg) => {
+                                    st.emit_toast(
+                                        "已定位目标会话（未发送内容）".to_string(),
+                                        msg,
+                                        false,
+                                        false,
+                                    );
+                                }
+                                Err(err) => {
+                                    st.emit_toast(
+                                        "定位目标会话失败".to_string(),
+                                        err,
+                                        true,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                        UiAction::BindCurrentSession(id) => {
+                            match st.resume_mgr.bind_current_session(&id, now_ts) {
+                                Ok(msg) => {
+                                    let cfg = st.registry.config.clone();
+                                    st.resume_mgr.sync_schedules_for_mode(&cfg, now_ts);
+                                    st.registry.reconcile_power(st.resume_mgr.records());
+                                    st.emit_toast(
+                                        "已手动绑定当前会话".to_string(),
+                                        msg,
+                                        false,
+                                        false,
+                                    );
+                                }
+                                Err(err) => {
+                                    st.emit_toast(
+                                        "绑定当前会话失败".to_string(),
+                                        err,
+                                        true,
+                                        false,
+                                    );
+                                }
+                            }
                         }
                         UiAction::SetQuotaWaitMode(mode) => {
                             match st
@@ -675,20 +838,23 @@ fn main() {
                         }
                         UiAction::Exit => {
                             st.registry.shutdown();
+                            st.publish_snapshot();
                             act_stop.store(true, Ordering::SeqCst);
                             break;
                         }
                     }
+                    st.publish_snapshot();
                 }
             })
             .ok();
 
-        let snap_shared = shared.clone();
+        // UI 线程只从独立 RwLock 快照缓存读取状态，绝不争抢 DaemonState 互斥锁，彻底消除无响应挂起 (Event 1002)
+        let ui_snap_cache = snap_cache.clone();
         let snap_provider = Arc::new(move || {
-            snap_shared
-                .lock()
+            ui_snap_cache
+                .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .snapshot()
+                .clone()
         });
         win_ui::run_tray_loop_with_options(
             snap_provider,

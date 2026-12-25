@@ -207,10 +207,9 @@ pub fn discover_agy_binary(configured: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-#[allow(clippy::type_complexity)]
-fn query_running_rows(
-    db_path: &Path,
-) -> Result<Vec<(String, String, Option<String>, String, bool)>, String> {
+type RunningSessionRow = (String, String, Option<String>, String, bool);
+
+fn query_running_rows(db_path: &Path) -> Result<Vec<RunningSessionRow>, String> {
     #[cfg(windows)]
     {
         let sql = "SELECT conversation_id, COALESCE(title, ''), workspace_uris, COALESCE(status, ''), COALESCE(not_fully_idle, 0) \

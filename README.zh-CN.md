@@ -43,7 +43,7 @@ Agent Awake 不是普通的“常亮防休眠 / 晃鼠标”工具：
 
 - **双端精准任务识别**：融合官方生命周期 Hooks、Codex 结构化会话日志（`~/.codex/sessions/**/*.jsonl`）、Antigravity 只读状态库（`conversation_summaries.db` + `-wal`，直连 Windows 内置 `winsqlite3.dll`）、进程创建时间指纹（防 PID 复用）及可选 stdio MCP 租约。
 - **统一 Windows 电源仲裁**：基于原生 `PowerCreateRequest` / `PowerSetRequest` / `PowerClearRequest`，一个 Agent 结束绝不会误解除另一个正在运行 Agent 的唤醒保护。
-- **额度耗尽原生 UIA 桌面自动续跑**：识别额度耗尽与重置时间，持久化最小必要上下文（不存任何凭据），内置 2–10 分钟随机 Jitter、30–60 秒唤醒静置期、24 小时自动唤醒保护阈值、401/403/429 熔断与有限网络退避；通过独立 COM 线程上的原生 Windows UI Automation（UIA）精准核验目标窗口与会话，不强杀桌面端、不触碰 writer lock、不盲点屏幕坐标，动作后 5–30 秒内核实进入生成态。
+- **额度耗尽原生 UIA 桌面自动续跑**：识别额度耗尽与重置时间，持久化最小必要上下文（不存任何凭据），内置 2–10 分钟随机 Jitter、30–60 秒唤醒静置期、24 小时自动唤醒保护阈值、401/403/429 熔断与有限网络退避；通过独立 COM 线程上的原生 Windows UI Automation（UIA）主动定位并四态核验目标窗口与会话（支持 Codex `ProseMirror` 与 Antigravity `ComboBox` 富文本输入框），采用分层写入 + 回读校验与「发送」按钮 `InvokePattern` 可靠提交，不强杀桌面端、不触碰 writer lock、不盲点屏幕坐标，动作后 5–30 秒内核实进入生成态。
 - **自定义临时保持唤醒（1–24 小时）与安全清除日志**：支持原生弹窗设置 1–24 小时临时保持唤醒（仍允许息屏与锁屏），带实时倒计时、跨重启绝对到期持久化及到期自动还原原睡眠策略；支持带二次确认的一键清除历史与轮转日志，完整保留配置与任务状态。
 - **现代 Windows 11 原生界面与托盘**：纯 Rust Win32 + DWM + GDI+ 现代卡片 UI（约 1.2 MB、后台托盘常驻约 13 MB、空闲 CPU 0%），支持深/浅色一键切换、主界面/托盘睡眠策略即时同步与 `--legacy-ui` 经典界面回退。
 - **纯本地低权限与零遥测**：不依赖 Electron / WebView2 / Python / Node.js，不监听任何网络端口，零遥测上传，Named Pipe 按当前用户 SID 严格权限隔离。
@@ -87,20 +87,20 @@ Google Antigravity（Hooks + 状态库 + MCP）──┘     (30s 结束复核 /
 | 客户端 | 任务识别与智能防睡眠 | 额度恢复自动续跑 | 说明 |
 |---|---|---|---|
 | **OpenAI Codex Desktop** | 支持（Hooks + 共享会话日志） | 支持（**Windows 原生 UIA**） | 多重核验窗口与目标会话，优先点击明确 `Continue` 按钮或在空输入框安全续跑，5–30 秒内核实进入生成态；绝不强杀桌面端或删除 writer lock |
-| **OpenAI Codex CLI** | 支持（Hooks + 会话日志） | 任务检测与防睡眠 | v0.2.1 统一采用桌面原生 UIA 自动续跑，不再调用无人值守 CLI 或自动 Fork |
-| **Google Antigravity Desktop** | 支持（Hooks + `conversation_summaries.db` + `-wal`） | 支持（**Windows 原生 UIA**） | 通过原生 UIA 控件树核验目标会话并安全继续；若系统处于锁屏态则自动进入 `WAITING_FOR_UNLOCK` 等待解锁，绝不绕过锁屏 |
+| **OpenAI Codex CLI** | 支持（Hooks + 会话日志） | 任务检测与防睡眠 | 统一采用桌面原生 UIA 自动续跑，不再调用无人值守 CLI 或自动 Fork |
+| **Google Antigravity Desktop** | 支持（Hooks + `conversation_summaries.db` + `-wal`） | 支持（**Windows 原生 UIA**） | 识别 `ComboBox`（`Message input`）输入框与 `Cancel (Ctrl+D)` 停止态并通过原生 UIA 安全续跑；若系统处于锁屏态则自动进入 `WAITING_FOR_UNLOCK` 等待解锁，绝不绕过锁屏 |
 | **Google Antigravity CLI (`agy`)** | 支持（Hooks + 本地状态库） | 任务检测与防睡眠 | 绝不传递 `--dangerously-skip-permissions` |
 
 ---
 
 ## 下载与安装
 
-### 方式 A：Windows x64 便携版（v0.2.1 推荐）
+### 方式 A：Windows x64 便携版（v0.2.3 推荐）
 
-1. 前往 [GitHub Releases](../../releases) 下载 `Agent-Awake-v0.2.1-windows-x64-portable.zip` 与 `SHA256SUMS.txt`。
+1. 前往 [GitHub Releases](../../releases) 下载 `Agent-Awake-v0.2.3-windows-x64-portable.zip` 与 `SHA256SUMS.txt`。
 2. 在 PowerShell 校验 SHA-256：
    ```powershell
-   Get-FileHash .\Agent-Awake-v0.2.1-windows-x64-portable.zip -Algorithm SHA256
+   Get-FileHash .\Agent-Awake-v0.2.3-windows-x64-portable.zip -Algorithm SHA256
    ```
 3. 解压后直接双击运行 `agent-awake-app.exe` 即可。
 
@@ -170,7 +170,7 @@ agent-awake status [--json]
 agent-awake hooks status|install|repair|uninstall [--agent codex|antigravity|all]
 agent-awake pause on|off
 agent-awake hold <1-24>h|<分钟数>|off
-agent-awake resume list|cancel|retry|enable|disable|mode energy|reliable
+agent-awake resume list|cancel [--id ID]|locate --id ID|bind --id ID [--yes]|retry [--id ID]|enable|disable|mode energy|reliable
 agent-awake uia-audit [--json]
 agent-awake logs path|clear --yes
 agent-awake autostart status|enable|disable

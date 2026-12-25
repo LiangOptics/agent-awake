@@ -1210,17 +1210,7 @@ impl TaskRegistry {
         let has_pending_resume = pending_resumes
             .iter()
             .any(|r| r.status.is_pending() || r.status.is_attention_state());
-        let has_resume_failure = pending_resumes.iter().any(|r| {
-            matches!(
-                r.status,
-                ResumeStatus::TargetNotFound
-                    | ResumeStatus::TargetUnverified
-                    | ResumeStatus::UiaUnsupported
-                    | ResumeStatus::UiaTimeout
-                    | ResumeStatus::ResumeFailed
-                    | ResumeStatus::ManualIntervention
-            )
-        });
+        let has_resume_failure = pending_resumes.iter().any(|r| r.status.is_hard_attention());
         let next_resume_at = pending_resumes
             .iter()
             .filter(|r| r.can_auto_resume && r.status.is_waiting_trigger())

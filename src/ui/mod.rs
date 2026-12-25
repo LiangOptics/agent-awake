@@ -34,24 +34,11 @@ const TIMER_REFRESH_ID: usize = 1;
 const TIMER_QUICK_REFRESH_ID: usize = 2;
 
 /// 主窗口 UI 实现模式（默认 Modern，可通过 `--legacy-ui` 或 `--no-default-features --features legacy-ui` 随时回退）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum UiMode {
+    #[default]
     Modern,
     Legacy,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for UiMode {
-    fn default() -> Self {
-        #[cfg(feature = "modern-ui")]
-        {
-            Self::Modern
-        }
-        #[cfg(all(not(feature = "modern-ui"), feature = "legacy-ui"))]
-        {
-            Self::Legacy
-        }
-    }
 }
 
 /// UI 启动参数（仅影响外观与展示，不触碰核心业务规则）。
@@ -352,6 +339,33 @@ unsafe fn handle_command(state: &mut TrayHostState, cmd: usize) {
         }
         CMD_CANCEL_PENDING => {
             let _ = state.action_tx.send(UiAction::CancelPendingResumes);
+        }
+        CMD_MANAGE_PENDING => {
+            let snap = (state.snapshot_fn)();
+            let tasks: Vec<crate::models::PendingResume> =
+                crate::app_state::active_pending_resumes(&snap)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+            let parent = state.main_window.hwnd();
+            if let Some(act) = dialogs::show_pending_tasks_manager_dialog(parent, tasks) {
+                match act {
+                    dialogs::PendingTaskDialogAction::Locate(id) => {
+                        let _ = state.action_tx.send(UiAction::LocateTargetSession(id));
+                    }
+                    dialogs::PendingTaskDialogAction::BindCurrent(id) => {
+                        let _ = state.action_tx.send(UiAction::BindCurrentSession(id));
+                    }
+                    dialogs::PendingTaskDialogAction::Retry(id) => {
+                        let _ = state.action_tx.send(UiAction::RetrySingleResume(id));
+                    }
+                    dialogs::PendingTaskDialogAction::CancelOne(id) => {
+                        let _ = state.action_tx.send(UiAction::CancelSingleResume(id));
+                    }
+                }
+            } else {
+                return;
+            }
         }
         CMD_RETRY_NOW => {
             let _ = state.action_tx.send(UiAction::RetryResumeNow);

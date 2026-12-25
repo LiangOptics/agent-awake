@@ -38,7 +38,7 @@ fn main() {
         "hold" => cmd_hold(&args[1..], &pipe),
         "resume" => cmd_resume(&args[1..], &pipe, json_mode),
         "resume-tick" => cmd_resume_tick(&args[1..], &pipe),
-        "uia-audit" => cmd_uia_audit(json_mode),
+        "uia-audit" => cmd_uia_audit(&args[1..], &pipe, json_mode),
         "logs" => cmd_logs(&args[1..], &pipe),
         "autostart" => cmd_autostart(&args[1..]),
         "scheduler" => cmd_scheduler(&args[1..]),
@@ -227,10 +227,49 @@ fn cmd_resume(args: &[String], pipe: &str, json_mode: bool) {
     match sub {
         "list" => cmd_status(pipe, json_mode),
         "cancel" => {
-            send_and_print(
-                pipe,
-                &ControlRequest::simple(ControlAction::CancelPendingResumes),
-            );
+            if let Some(id) = flag_value(args, "--id") {
+                let req = ControlRequest {
+                    id: Some(id),
+                    ..ControlRequest::simple(ControlAction::CancelSingleResume)
+                };
+                send_and_print(pipe, &req);
+            } else {
+                send_and_print(
+                    pipe,
+                    &ControlRequest::simple(ControlAction::CancelPendingResumes),
+                );
+            }
+        }
+        "locate" => {
+            let Some(id) = flag_value(args, "--id") else {
+                eprintln!("用法: agent-awake resume locate --id <TASK_OR_SESSION_ID>");
+                std::process::exit(2);
+            };
+            let req = ControlRequest {
+                id: Some(id),
+                ..ControlRequest::simple(ControlAction::LocateTargetSession)
+            };
+            send_and_print(pipe, &req);
+        }
+        "bind" => {
+            let Some(id) = flag_value(args, "--id") else {
+                eprintln!("用法: agent-awake resume bind --id <TASK_OR_SESSION_ID> [--yes]");
+                std::process::exit(2);
+            };
+            if !args.iter().any(|a| a == "--yes" || a == "-y") {
+                let inspect = ControlRequest {
+                    id: Some(id.clone()),
+                    ..ControlRequest::simple(ControlAction::InspectCurrentSession)
+                };
+                send_and_print(pipe, &inspect);
+                println!("请核对以上当前打开的会话信息；确认无误后附加 --yes 执行绑定：agent-awake resume bind --id {id} --yes");
+                return;
+            }
+            let req = ControlRequest {
+                id: Some(id),
+                ..ControlRequest::simple(ControlAction::BindCurrentSession)
+            };
+            send_and_print(pipe, &req);
         }
         "retry" => {
             let req = ControlRequest {
@@ -262,15 +301,30 @@ fn cmd_resume(args: &[String], pipe: &str, json_mode: bool) {
             send_and_print(pipe, &req);
         }
         _ => {
-            eprintln!(
-                "用法: agent-awake resume list|cancel|retry|enable|disable|mode energy|reliable"
-            );
+            eprintln!("用法: agent-awake resume list|cancel [--id ID]|locate --id ID|bind --id ID [--yes]|retry [--id ID]|enable|disable|mode energy|reliable");
             std::process::exit(2);
         }
     }
 }
 
-fn cmd_uia_audit(json_mode: bool) {
+fn cmd_uia_audit(args: &[String], pipe: &str, json_mode: bool) {
+    let force_local = args.iter().any(|a| a == "--local");
+    if !force_local && !json_mode {
+        if let Ok(reply) =
+            ControlClient::new(pipe).send(&ControlRequest::simple(ControlAction::UiaAudit))
+        {
+            if reply.ok {
+                let report_path = agent_awake::config::log_dir().join("uia-audit-report.txt");
+                if let Ok(text) = std::fs::read_to_string(&report_path) {
+                    print!("{text}");
+                }
+                if let Some(msg) = reply.message {
+                    println!("{msg}");
+                }
+                return;
+            }
+        }
+    }
     let backend = agent_awake::uia::WindowsUiaBackend;
     match agent_awake::uia::write_uia_audit_report(&backend) {
         Ok((report, path)) => {
@@ -474,9 +528,9 @@ fn print_help() {
   agent-awake mcp [--pipe PATH]
   agent-awake pause on|off [--pipe PATH]
   agent-awake hold <1-24>h|<分钟数>|off [--pipe PATH]
-  agent-awake resume list|cancel|retry|enable|disable|mode energy|reliable [--pipe PATH]
+  agent-awake resume list|cancel [--id ID]|locate --id ID|bind --id ID [--yes]|retry [--id ID]|enable|disable|mode energy|reliable [--pipe PATH]
   agent-awake resume-tick [--id ID] [--pipe PATH]
-  agent-awake uia-audit [--json]
+  agent-awake uia-audit [--json] [--local] [--pipe PATH]
   agent-awake logs path|clear --yes [--pipe PATH]
   agent-awake autostart status|enable|disable
   agent-awake scheduler list|clear

@@ -26,8 +26,8 @@ struct LegacyCtx {
     tray_hwnd: HWND,
 }
 
-#[allow(clippy::missing_safety_doc)]
 impl LegacyStatusWindow {
+    #[allow(clippy::missing_safety_doc)]
     pub unsafe fn create(
         hinstance: HINSTANCE,
         tray_hwnd: HWND,
@@ -174,6 +174,7 @@ impl LegacyStatusWindow {
         self.hwnd
     }
 
+    #[allow(clippy::missing_safety_doc)]
     pub unsafe fn show_and_focus(&self) {
         if IsIconic(self.hwnd) != 0 {
             ShowWindow(self.hwnd, SW_RESTORE);
@@ -183,6 +184,7 @@ impl LegacyStatusWindow {
         SetForegroundWindow(self.hwnd);
     }
 
+    #[allow(clippy::missing_safety_doc)]
     pub unsafe fn update(&mut self, snap: &StatusSnapshot) {
         let text = format_status_text(snap);
         if text != self.last_text {
@@ -192,6 +194,7 @@ impl LegacyStatusWindow {
         }
     }
 
+    #[allow(clippy::missing_safety_doc)]
     pub unsafe fn destroy(&mut self) {
         if !self.hwnd.is_null() {
             let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut LegacyCtx;

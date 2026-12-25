@@ -439,8 +439,13 @@ pub unsafe fn show_tray_context_menu(tray_hwnd: HWND, snap: &StatusSnapshot) {
         MF_STRING | MF_GRAYED,
     );
     add_item(
+        CMD_MANAGE_PENDING,
+        "管理待恢复任务（定位 / 绑定 / 单条操作）...",
+        MF_STRING | if has_pending { 0 } else { MF_GRAYED },
+    );
+    add_item(
         CMD_CANCEL_PENDING,
-        "取消待恢复任务",
+        "取消全部待恢复任务",
         MF_STRING | if has_pending { 0 } else { MF_GRAYED },
     );
     add_item(
