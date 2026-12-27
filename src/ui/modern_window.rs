@@ -59,6 +59,7 @@ enum ButtonKind {
     ToggleWaitMode,
     OpenLog,
     ClearLogs,
+    CreateResume,
     ManagePending,
     CancelPending,
 }
@@ -428,6 +429,10 @@ unsafe fn handle_button_click(hwnd: HWND, ctx: &mut ModernCtx, kind: ButtonKind,
         }
         ButtonKind::ClearLogs => {
             SendMessageW(ctx.tray_hwnd, WM_COMMAND, CMD_CLEAR_LOGS, 0);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        ButtonKind::CreateResume => {
+            SendMessageW(ctx.tray_hwnd, WM_COMMAND, CMD_CREATE_RESUME, 0);
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         ButtonKind::ManagePending => {
@@ -1294,8 +1299,9 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
     );
 
     if !pending.is_empty() {
-        let cancel_w = s(76.0);
-        let manage_w = s(84.0);
+        let cancel_w = s(72.0);
+        let manage_w = s(76.0);
+        let create_w = s(84.0);
         let btn_h = s(22.0);
         let cancel_rect = RectF::new(
             pad + content_w - s(16.0) - cancel_w,
@@ -1304,11 +1310,45 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
             btn_h,
         );
         let manage_rect = RectF::new(
-            cancel_rect.x - s(8.0) - manage_w,
+            cancel_rect.x - s(6.0) - manage_w,
             y + s(8.0),
             manage_w,
             btn_h,
         );
+        let create_rect = RectF::new(
+            manage_rect.x - s(6.0) - create_w,
+            y + s(8.0),
+            create_w,
+            btn_h,
+        );
+
+        let cr_bg = if ctx.hovered == Some(ButtonKind::CreateResume)
+            || ctx.pressed == Some(ButtonKind::CreateResume)
+        {
+            pal.green_bg
+        } else {
+            pal.card_subtle_bg
+        };
+        c.draw_rounded_rect(
+            create_rect,
+            s(6.0),
+            Some(cr_bg),
+            Some((pal.green_border, 1.0)),
+        );
+        c.draw_text(
+            "+ 新建任务",
+            create_rect,
+            s(11.0),
+            true,
+            pal.green,
+            TextAlign::Center,
+            TextAlign::Center,
+        );
+        ctx.buttons.push(HitButton {
+            kind: ButtonKind::CreateResume,
+            rect: create_rect,
+            enabled: true,
+        });
 
         let m_bg = if ctx.hovered == Some(ButtonKind::ManagePending)
             || ctx.pressed == Some(ButtonKind::ManagePending)
@@ -1361,10 +1401,50 @@ fn paint_dashboard(c: &Canvas, ctx: &mut ModernCtx, w: f32, h: f32) {
             enabled: true,
         });
     } else {
+        let create_w = s(88.0);
+        let btn_h = s(22.0);
+        let create_rect = RectF::new(
+            pad + content_w - s(16.0) - create_w,
+            y + s(8.0),
+            create_w,
+            btn_h,
+        );
+        let cr_bg = if ctx.hovered == Some(ButtonKind::CreateResume)
+            || ctx.pressed == Some(ButtonKind::CreateResume)
+        {
+            pal.green_bg
+        } else {
+            pal.card_subtle_bg
+        };
+        c.draw_rounded_rect(
+            create_rect,
+            s(6.0),
+            Some(cr_bg),
+            Some((pal.green_border, 1.0)),
+        );
         c.draw_text(
-            "Windows 原生 UIA · 2-10m Jitter · 唤醒保护 · 严格熔断",
-            RectF::new(pad + s(190.0), y + s(9.0), content_w - s(206.0), s(20.0)),
+            "+ 新建任务",
+            create_rect,
             s(11.0),
+            true,
+            pal.green,
+            TextAlign::Center,
+            TextAlign::Center,
+        );
+        ctx.buttons.push(HitButton {
+            kind: ButtonKind::CreateResume,
+            rect: create_rect,
+            enabled: true,
+        });
+        c.draw_text(
+            "Windows 原生 UIA · 定时唤醒 · 严格核验",
+            RectF::new(
+                pad + s(165.0),
+                y + s(9.0),
+                content_w - s(188.0) - create_w,
+                s(20.0),
+            ),
+            s(10.8),
             false,
             pal.text_muted,
             TextAlign::Far,

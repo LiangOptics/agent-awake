@@ -340,6 +340,14 @@ unsafe fn handle_command(state: &mut TrayHostState, cmd: usize) {
         CMD_CANCEL_PENDING => {
             let _ = state.action_tx.send(UiAction::CancelPendingResumes);
         }
+        CMD_CREATE_RESUME => {
+            let parent = state.main_window.hwnd();
+            if let Some(draft) = dialogs::show_create_resume_task_dialog(parent) {
+                let _ = state.action_tx.send(UiAction::CreateManualResume(draft));
+            } else {
+                return;
+            }
+        }
         CMD_MANAGE_PENDING => {
             let snap = (state.snapshot_fn)();
             let tasks: Vec<crate::models::PendingResume> =

@@ -5,6 +5,22 @@ All notable changes to **Agent Awake** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-12-27
+
+### Added
+- **Manual Scheduled Wake & Resume Task Creation (Custom Start Time)**:
+  - Added an always-visible `+ 新建任务` button in the Auto-Resume card header (modern and legacy UIs) plus a system tray menu entry (`新建自动唤醒与恢复任务...`), so users can create new wake-and-resume tasks at any time even after cancelling all pending tasks.
+  - Added a native Win32 modal dialog supporting target app selection (**OpenAI Codex Desktop** / **Google Antigravity Desktop**), one-click capture of the currently open conversation, quick preset buttons (`+15分钟`, `+1小时`, `+3小时`), and flexible schedule parsing (`YYYY-MM-DD HH:MM`, `HH:MM` with automatic next-day rollover, `+30m`, `+2h`, `45分钟`).
+- **Exact WakeToRun Scheduling & 7-Day Horizon for Manual Tasks**:
+  - Added `ResetTimeSource::UserScheduled`, `ManualResumeDraft`, and `ResumeManager::create_manual_resume` with exact `scheduled_at` timing (0 jitter) and up to a 7-day wake horizon while keeping automatic quota-reset tasks capped at the 24-hour safety horizon.
+- **CLI Support for Manual Resume Tasks**:
+  - Added `agent-awake resume add [--client codex|antigravity] (--at "YYYY-MM-DD HH:MM" | --at "HH:MM" | --in 30m) [--title "..."] [--project "..."] [--from-current]`.
+- **Acceptance Test Suite**:
+  - Added `tests/uia_v024_manual_schedule_tests.rs` covering time parsing, recreating tasks after cancel-all, exact Codex and Antigravity wake-and-resume execution, and 48-hour manual horizon vs 24-hour auto-quota cap (**57 / 57** passing tests).
+
+### Fixed
+- Excluded internal `manual-*` placeholder session IDs from `TargetSessionSpec::thread_id` matching so manually created desktop tasks never trigger false `ThreadID=MISMATCHED` verification failures.
+
 ## [0.2.3] - 2026-12-25
 
 ### Added

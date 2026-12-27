@@ -226,6 +226,7 @@ fn cmd_resume(args: &[String], pipe: &str, json_mode: bool) {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     match sub {
         "list" => cmd_status(pipe, json_mode),
+        "add" => cmd_resume_add(&args[1..], pipe),
         "cancel" => {
             if let Some(id) = flag_value(args, "--id") {
                 let req = ControlRequest {
@@ -301,10 +302,104 @@ fn cmd_resume(args: &[String], pipe: &str, json_mode: bool) {
             send_and_print(pipe, &req);
         }
         _ => {
-            eprintln!("用法: agent-awake resume list|cancel [--id ID]|locate --id ID|bind --id ID [--yes]|retry [--id ID]|enable|disable|mode energy|reliable");
+            eprintln!("用法: agent-awake resume list|add --at <时间>|--in <时长>|cancel [--id ID]|locate --id ID|bind --id ID [--yes]|retry [--id ID]|enable|disable|mode energy|reliable");
             std::process::exit(2);
         }
     }
+}
+
+fn cmd_resume_add(args: &[String], pipe: &str) {
+    let client_str = flag_value(args, "--client").unwrap_or_else(|| "codex".to_string());
+    let client = match client_str.to_ascii_lowercase().as_str() {
+        "codex" => ResumeClientKind::Codex,
+        "antigravity" | "agy" => ResumeClientKind::AntigravityDesktop,
+        other => {
+            eprintln!("无效的 --client 参数: {other}（可选：codex | antigravity）");
+            std::process::exit(2);
+        }
+    };
+
+    let Some(time_raw) = flag_value(args, "--at").or_else(|| flag_value(args, "--in")) else {
+        eprintln!(
+            "用法: agent-awake resume add [--client codex|antigravity] (--at \"YYYY-MM-DD HH:MM\" | --at \"HH:MM\" | --in 30m) [--title \"会话标题\"] [--project \"项目名\"] [--from-current]"
+        );
+        std::process::exit(2);
+    };
+
+    let scheduled_at = match parse_user_schedule_time(&time_raw, now()) {
+        Ok(ts) => ts,
+        Err(err) => {
+            eprintln!("时间参数无效: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    let from_current = args.iter().any(|a| a == "--from-current");
+    let mut session_title = flag_value(args, "--title").unwrap_or_default();
+    let mut project_name = flag_value(args, "--project");
+    let mut message_fingerprints = Vec::new();
+    let mut window_title = None;
+    let mut app_path = None;
+
+    if from_current || session_title.trim().is_empty() {
+        use agent_awake::uia::{adapter_for, AppIdentityVerdict, UiaBackend, WindowsUiaBackend};
+        let backend = WindowsUiaBackend;
+        let adapter = adapter_for(client);
+        let wins = match backend.inspect_app_windows(client) {
+            Ok(w) => w,
+            Err(err) => {
+                eprintln!("读取当前打开窗口失败: {err}（请附加 --title 手动指定会话标题）");
+                std::process::exit(1);
+            }
+        };
+        let Some(win) = wins.iter().find(|w| {
+            matches!(
+                adapter.identify_application(w),
+                AppIdentityVerdict::Confirmed { .. }
+            ) && w.accessibility_tree_exposed
+        }) else {
+            eprintln!(
+                "未检测到可读的 {} 窗口，请先打开对应对话或使用 --title \"会话标题\" 手动指定。",
+                adapter.app_name()
+            );
+            std::process::exit(1);
+        };
+        let cap = adapter.capture_active_session(win);
+        if session_title.trim().is_empty() {
+            if let Some(t) = cap.current_session_title {
+                session_title = t;
+            }
+        }
+        if project_name.is_none() {
+            project_name = cap.project_hint;
+        }
+        message_fingerprints = cap.message_fingerprints;
+        window_title = Some(cap.window_title);
+        app_path = Some(cap.executable_path);
+    }
+
+    if session_title.trim().is_empty() {
+        eprintln!("未能获取目标会话标题，请使用 --title \"会话标题\" 明确指定。");
+        std::process::exit(2);
+    }
+
+    let draft = ManualResumeDraft {
+        client,
+        scheduled_at,
+        session_title: session_title.trim().to_string(),
+        project_name,
+        cwd: None,
+        session_id: None,
+        message_fingerprints,
+        window_title,
+        app_path,
+        manual_binding_confirmed: true,
+    };
+    let req = ControlRequest {
+        manual_resume: Some(draft),
+        ..ControlRequest::simple(ControlAction::CreateManualResume)
+    };
+    send_and_print(pipe, &req);
 }
 
 fn cmd_uia_audit(args: &[String], pipe: &str, json_mode: bool) {
@@ -528,7 +623,7 @@ fn print_help() {
   agent-awake mcp [--pipe PATH]
   agent-awake pause on|off [--pipe PATH]
   agent-awake hold <1-24>h|<分钟数>|off [--pipe PATH]
-  agent-awake resume list|cancel [--id ID]|locate --id ID|bind --id ID [--yes]|retry [--id ID]|enable|disable|mode energy|reliable [--pipe PATH]
+  agent-awake resume list|add --at <时间>|--in <时长> [--client codex|antigravity] [--title 标题] [--project 项目] [--from-current]|cancel [--id ID]|locate --id ID|bind --id ID [--yes]|retry [--id ID]|enable|disable|mode energy|reliable [--pipe PATH]
   agent-awake resume-tick [--id ID] [--pipe PATH]
   agent-awake uia-audit [--json] [--local] [--pipe PATH]
   agent-awake logs path|clear --yes [--pipe PATH]

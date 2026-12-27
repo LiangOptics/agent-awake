@@ -99,12 +99,12 @@ Google Antigravity (Hooks + DB + MCP) ──┘       (30s grace, PID        (Po
 
 ## Download & Installation
 
-### Option A: Windows x64 Portable (Recommended for v0.2.3)
+### Option A: Windows x64 Portable (Recommended for v0.2.4)
 
-1. Download `Agent-Awake-v0.2.3-windows-x64-portable.zip` and `SHA256SUMS.txt` from the [GitHub Releases](../../releases) page.
+1. Download `Agent-Awake-v0.2.4-windows-x64-portable.zip` and `SHA256SUMS.txt` from the [GitHub Releases](../../releases) page.
 2. Verify the SHA-256 checksum in PowerShell:
    ```powershell
-   Get-FileHash .\Agent-Awake-v0.2.3-windows-x64-portable.zip -Algorithm SHA256
+   Get-FileHash .\Agent-Awake-v0.2.4-windows-x64-portable.zip -Algorithm SHA256
    ```
 3. Extract the archive and run `agent-awake-app.exe`.
 

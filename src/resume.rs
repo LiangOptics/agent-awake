@@ -1,4 +1,4 @@
-//! 原生 Windows UI Automation (UIA) 桌面自动续跑引擎（v0.2.3）。
+//! 原生 Windows UI Automation (UIA) 桌面自动续跑引擎（v0.2.4）。
 //!
 //! 完整状态机：
 //! `WAITING_FOR_RESET -> SYSTEM_RESUME -> WAITING_FOR_DISPLAY -> FINDING_APPLICATION
@@ -647,10 +647,183 @@ impl ResumeManager {
         }
     }
 
+    /// 手动新建自动唤醒与恢复任务（精确按用户设定时间启动，不叠加随机 Jitter，允许提前最多 7 天）。
+    pub fn create_manual_resume(
+        &mut self,
+        draft: ManualResumeDraft,
+        config: &AppConfig,
+        now_ts: f64,
+    ) -> Result<(PendingResume, ResumeNotification), String> {
+        let title = draft.session_title.trim();
+        if title.is_empty() {
+            return Err("目标会话标题不能为空。".to_string());
+        }
+        if is_synthetic_placeholder_title(title) {
+            return Err(
+                "请填写具体的目标会话标题（不能使用通用占位名如 ChatGPT / Codex）。".to_string(),
+            );
+        }
+        if !draft.scheduled_at.is_finite() || draft.scheduled_at <= now_ts + 5.0 {
+            return Err("启动时间必须晚于当前时间（至少 5 秒后）。".to_string());
+        }
+        if draft.scheduled_at > now_ts + 7.0 * 86_400.0 {
+            return Err("启动时间超出上限：最多支持提前 7 天创建定时唤醒任务。".to_string());
+        }
+
+        let session_id = draft
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("manual-{}", &new_id()[..12]));
+        let project_name = draft
+            .project_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let cwd = draft
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_default();
+
+        let mut keywords = vec![title.to_string()];
+        if let Some(ref proj) = project_name {
+            if proj.len() >= 2 && !keywords.iter().any(|k| k.eq_ignore_ascii_case(proj)) {
+                keywords.push(proj.clone());
+            }
+        }
+
+        let scheduled_str = format_local_time(draft.scheduled_at);
+        let id = new_id();
+        let rec = PendingResume {
+            id: id.clone(),
+            client: draft.client,
+            execution_mode: CodexExecutionMode::DesktopUia,
+            session_id: session_id.clone(),
+            task_id: format!("manual-{id}"),
+            cwd,
+            interrupted_at: now_ts,
+            reason: format!("用户手动定时唤醒与恢复（计划时间：{scheduled_str}）"),
+            quota_reset_at: Some(draft.scheduled_at),
+            reset_time_source: ResetTimeSource::UserScheduled,
+            quota_window_kind: QuotaWindowKind::Other,
+            minimal_context: title.to_string(),
+            sandbox_policy: None,
+            approval_mode: None,
+            model: None,
+            codex_cli_version: None,
+            retry_count: 0,
+            max_retries: config.max_resume_retries.max(1),
+            network_retry_count: 0,
+            jitter_delay_secs: Some(0),
+            jitter_cycle_anchor: Some(draft.scheduled_at.floor() as i64),
+            wake_stabilize_until: None,
+            next_attempt_at: draft.scheduled_at,
+            status: ResumeStatus::WaitingReset,
+            can_auto_resume: true,
+            scheduler_task_name: None,
+            app_server_pid: None,
+            app_server_identity: None,
+            cli_pid: None,
+            fork_count: 0,
+            fork_attempted: false,
+            parent_session_id: None,
+            forked_session_id: None,
+            lock_recheck_count: 0,
+            manual_retry_requested: false,
+            current_run_is_fork: false,
+            stdout_log_path: None,
+            stderr_log_path: None,
+            last_success_event: None,
+            completed_at: None,
+            last_error_class: None,
+            last_error: None,
+            checkpoint_completed_steps: Vec::new(),
+            checkpoint_pending_steps: Vec::new(),
+            requires_manual_fork_approval: false,
+            target_app_path: draft
+                .app_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            target_window_title: draft
+                .window_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            target_session_title: Some(title.to_string()),
+            target_task_fingerprint: project_name.clone(),
+            target_keywords: keywords,
+            last_observed_ui_state: None,
+            uia_action_dispatched: false,
+            uia_dispatched_at: None,
+            uia_last_transition_at: Some(now_ts),
+            target_project_name: project_name,
+            target_message_fingerprints: draft.message_fingerprints,
+            last_active_at: Some(now_ts),
+            uia_recheck_count: 0,
+            manual_binding_confirmed: true,
+            bound_session_title: Some(title.to_string()),
+            last_verification_summary: None,
+        };
+
+        self.records.push(rec);
+        self.persist();
+        self.sync_schedules_for_mode(config, now_ts);
+
+        let created = self
+            .records
+            .iter()
+            .find(|r| r.id == id)
+            .cloned()
+            .ok_or_else(|| "创建任务后读取记录失败".to_string())?;
+
+        let sched_note = if !config.auto_resume_enabled {
+            "（提醒：当前「自动续跑」总开关已关闭，请开启后再等待触发）".to_string()
+        } else if config.quota_wait_mode == QuotaWaitMode::EnergySaving {
+            if let Some(tn) = &created.scheduler_task_name {
+                format!("（已创建 Windows 定时唤醒计划任务：{tn}）")
+            } else {
+                "（未能创建 Windows WakeToRun 计划任务，请检查系统权限或切换保持唤醒模式）"
+                    .to_string()
+            }
+        } else {
+            "（当前处于保持唤醒模式，到点将直接执行 UIA 恢复）".to_string()
+        };
+
+        log_info(
+            "resume",
+            &format!(
+                "已手动新建定时唤醒与恢复任务 [{}] id={} 标题=`{title}` 计划时间={scheduled_str} {sched_note}",
+                created.client.display_zh(),
+                created.id
+            ),
+        );
+
+        let note = ResumeNotification {
+            title: format!("已新建 {} 定时唤醒与恢复任务", created.client.display_zh()),
+            body: format!("将在 {scheduled_str} 启动并尝试向「{title}」发送继续。{sched_note}"),
+            is_error: false,
+        };
+        Ok((created, note))
+    }
+
     /// 根据当前睡眠策略与 `auto_resume_enabled` 同步 Windows Task Scheduler (`WakeToRun`) 唤醒任务。
     pub fn sync_schedules_for_mode(&mut self, config: &AppConfig, now_ts: f64) {
         let mut changed = false;
         for rec in &mut self.records {
+            let within_horizon = if rec.reset_time_source == ResetTimeSource::UserScheduled {
+                rec.next_attempt_at <= now_ts + 7.0 * 86_400.0
+            } else {
+                !exceeds_auto_wake_horizon(rec.next_attempt_at, now_ts, config)
+            };
             let needs_wake_task = config.auto_resume_enabled
                 && config.quota_wait_mode == QuotaWaitMode::EnergySaving
                 && rec.can_auto_resume
@@ -659,7 +832,7 @@ impl ResumeManager {
                     ResumeStatus::WaitingReset | ResumeStatus::RetryWait
                 )
                 && rec.next_attempt_at > now_ts
-                && !exceeds_auto_wake_horizon(rec.next_attempt_at, now_ts, config);
+                && within_horizon;
 
             if needs_wake_task {
                 if let Ok(task_name) =
@@ -1983,8 +2156,7 @@ impl ResumeManager {
     }
 
     /// 6. VERIFYING_GENERATION：点击或发送后等待 5–30 秒，通过 UIA 核实是否真正进入生成态。
-    ///
-    /// 绝不重复点击或重复发送“继续”碰运气！
+    ///    绝不重复点击或重复发送“继续”碰运气！
     fn poll_verify_generation(
         &mut self,
         idx: usize,

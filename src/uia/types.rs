@@ -222,7 +222,10 @@ impl TargetSessionSpec {
             bound_session_title: rec.bound_session_title.clone(),
             project_name,
             cwd: (!rec.cwd.trim().is_empty()).then(|| rec.cwd.clone()),
-            thread_id: (!rec.session_id.trim().is_empty()).then(|| rec.session_id.clone()),
+            thread_id: {
+                let tid = rec.session_id.trim();
+                (!tid.is_empty() && !tid.starts_with("manual-")).then(|| tid.to_string())
+            },
             task_fingerprint: rec
                 .target_task_fingerprint
                 .clone()

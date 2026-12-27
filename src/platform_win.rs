@@ -438,6 +438,7 @@ pub unsafe fn show_tray_context_menu(tray_hwnd: HWND, snap: &StatusSnapshot) {
         "运行模式：Desktop UIA 自动续跑（无 CLI / 无 Fork）",
         MF_STRING | MF_GRAYED,
     );
+    add_item(CMD_CREATE_RESUME, "新建自动唤醒与恢复任务...", MF_STRING);
     add_item(
         CMD_MANAGE_PENDING,
         "管理待恢复任务（定位 / 绑定 / 单条操作）...",

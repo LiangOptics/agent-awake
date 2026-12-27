@@ -363,6 +363,23 @@ impl DaemonState {
                     }
                 }
             }
+            ControlAction::CreateManualResume => {
+                let Some(draft) = req.manual_resume else {
+                    return ControlReply::fail("缺少手动定时恢复任务参数 (manual_resume)");
+                };
+                let cfg = self.registry.config.clone();
+                match self.resume_mgr.create_manual_resume(draft, &cfg, now_ts) {
+                    Ok((created, note)) => {
+                        self.registry.reconcile_power(self.resume_mgr.records());
+                        self.emit_resume_notifications(vec![note.clone()]);
+                        let mut reply = ControlReply::ok(self.snapshot());
+                        reply.task_id = Some(created.id);
+                        reply.message = Some(format!("{}\n{}", note.title, note.body));
+                        reply
+                    }
+                    Err(err) => ControlReply::fail(err),
+                }
+            }
             ControlAction::RetryResumeNow => {
                 let n = self.resume_mgr.request_retry_now(req.id.as_deref(), now_ts);
                 let cfg = self.registry.config.clone();
@@ -771,6 +788,23 @@ fn main() {
                                 Err(err) => {
                                     st.emit_toast(
                                         "绑定当前会话失败".to_string(),
+                                        err,
+                                        true,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                        UiAction::CreateManualResume(draft) => {
+                            let cfg = st.registry.config.clone();
+                            match st.resume_mgr.create_manual_resume(draft, &cfg, now_ts) {
+                                Ok((_, note)) => {
+                                    st.registry.reconcile_power(st.resume_mgr.records());
+                                    st.emit_resume_notifications(vec![note]);
+                                }
+                                Err(err) => {
+                                    st.emit_toast(
+                                        "新建定时唤醒与恢复任务失败".to_string(),
                                         err,
                                         true,
                                         false,

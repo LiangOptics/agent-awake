@@ -221,6 +221,8 @@ pub enum ResetTimeSource {
     AccountApi,
     /// 无法获取真实恢复时间时使用用户配置的重试间隔。
     ConfiguredFallback,
+    /// 用户手动创建的定时唤醒与恢复任务时间。
+    UserScheduled,
 }
 
 impl ResetTimeSource {
@@ -230,8 +232,31 @@ impl ResetTimeSource {
             Self::ErrorMessageParsed => "错误信息解析时间",
             Self::AccountApi => "只读账户额度接口",
             Self::ConfiguredFallback => "配置默认重试间隔",
+            Self::UserScheduled => "用户手动定时",
         }
     }
+}
+
+/// 手动新建自动唤醒与恢复任务草稿载荷（由 UI 弹窗或 CLI 提交至守护进程）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManualResumeDraft {
+    pub client: ResumeClientKind,
+    pub scheduled_at: f64,
+    pub session_title: String,
+    #[serde(default)]
+    pub project_name: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub message_fingerprints: Vec<String>,
+    #[serde(default)]
+    pub window_title: Option<String>,
+    #[serde(default)]
+    pub app_path: Option<String>,
+    #[serde(default)]
+    pub manual_binding_confirmed: bool,
 }
 
 /// 单个活跃或复核中的任务条目。
@@ -854,6 +879,7 @@ pub enum ControlAction {
     LocateTargetSession,
     InspectCurrentSession,
     BindCurrentSession,
+    CreateManualResume,
     TriggerResumeTick,
     ClearLogs,
     UiaAudit,
@@ -908,6 +934,8 @@ pub struct ControlRequest {
     pub codex_execution_mode: Option<CodexExecutionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_resume: Option<ManualResumeDraft>,
 }
 
 impl ControlRequest {
@@ -923,6 +951,7 @@ impl ControlRequest {
             quota_wait_mode: None,
             codex_execution_mode: None,
             detail: None,
+            manual_resume: None,
         }
     }
 }
@@ -1022,6 +1051,126 @@ pub fn format_local_time(seconds: f64) -> String {
             .to_string(),
         None => "未知".to_string(),
     }
+}
+
+/// 格式化为本地时间输入字符串 `YYYY-MM-DD HH:MM`（用于定时弹窗预填与快捷按钮）。
+pub fn format_local_hm_input(seconds: f64) -> String {
+    let whole = seconds.floor() as i64;
+    match chrono::DateTime::from_timestamp(whole, 0) {
+        Some(utc) => utc
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
+        None => String::new(),
+    }
+}
+
+/// 解析用户自定义的定时唤醒与恢复启动时间。
+/// 支持：
+/// - 相对时间：`+30m` / `30m` / `30min` / `30分钟` / `+2h` / `2h` / `1.5h` / `2小时`
+/// - 当日/次日时刻：`HH:MM` / `HH:MM:SS`（若今日已过，自动顺延至明日同一时刻）
+/// - 完整日期时刻：`YYYY-MM-DD HH:MM` / `YYYY-MM-DD HH:MM:SS` / `YYYY/MM/DD HH:MM` / `YYYY/MM/DD HH:MM:SS`
+///
+/// 校验范围：必须晚于当前时间 5 秒以上，且不超过未来 7 天。
+pub fn parse_user_schedule_time(raw: &str, now_ts: f64) -> std::result::Result<f64, String> {
+    use chrono::{DateTime, Duration, Local, NaiveDateTime, NaiveTime, TimeZone};
+
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("请输入启动时间（如 2026-12-27 08:30、08:30 或 +30m）。".to_string());
+    }
+
+    let max_horizon = 7.0 * 86_400.0;
+    let check_bounds = |target: f64| -> std::result::Result<f64, String> {
+        if !target.is_finite() || target <= now_ts + 5.0 {
+            return Err("启动时间必须晚于当前时间（至少 5 秒后）。".to_string());
+        }
+        if target > now_ts + max_horizon {
+            return Err("启动时间超出上限：最多支持提前 7 天创建定时唤醒任务。".to_string());
+        }
+        Ok(target)
+    };
+
+    // 1. 相对时间解析（允许前导 '+'）
+    let rel_raw = s.strip_prefix('+').unwrap_or(s).trim();
+    let rel_lower = rel_raw.to_ascii_lowercase();
+    let rel_secs = if let Some(num_str) = rel_lower
+        .strip_suffix("分钟")
+        .or_else(|| rel_lower.strip_suffix("min"))
+        .or_else(|| rel_lower.strip_suffix('m'))
+    {
+        num_str
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v * 60.0)
+    } else if let Some(num_str) = rel_lower
+        .strip_suffix("小时")
+        .or_else(|| rel_lower.strip_suffix('h'))
+    {
+        num_str
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v * 3600.0)
+    } else {
+        None
+    };
+
+    if let Some(secs) = rel_secs {
+        return check_bounds((now_ts + secs).floor());
+    }
+
+    let now_utc = DateTime::from_timestamp(now_ts.floor() as i64, 0)
+        .ok_or_else(|| "当前系统时间无效。".to_string())?;
+    let now_local = now_utc.with_timezone(&Local);
+
+    // 2. 纯时刻 HH:MM / HH:MM:SS（过时自动顺延次日）
+    for fmt in ["%H:%M", "%H:%M:%S"] {
+        if let Ok(nt) = NaiveTime::parse_from_str(s, fmt) {
+            let today_ndt = now_local.date_naive().and_time(nt);
+            let mut target_dt = Local
+                .from_local_datetime(&today_ndt)
+                .single()
+                .or_else(|| Local.from_local_datetime(&today_ndt).earliest())
+                .ok_or_else(|| "无法解析本地时刻（可能处于夏令时切换边界）。".to_string())?;
+            if (target_dt.timestamp() as f64) <= now_ts + 5.0 {
+                let next_day = now_local.date_naive() + Duration::days(1);
+                let next_ndt = next_day.and_time(nt);
+                target_dt = Local
+                    .from_local_datetime(&next_ndt)
+                    .single()
+                    .or_else(|| Local.from_local_datetime(&next_ndt).earliest())
+                    .ok_or_else(|| "无法解析次日本地时刻。".to_string())?;
+            }
+            return check_bounds(target_dt.timestamp() as f64);
+        }
+    }
+
+    // 3. 完整日期时刻 YYYY-MM-DD HH:MM[:SS] 或 YYYY/MM/DD HH:MM[:SS]
+    let normalized = s.replace('T', " ");
+    for fmt in [
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(&normalized, fmt) {
+            let target_dt = Local
+                .from_local_datetime(&ndt)
+                .single()
+                .or_else(|| Local.from_local_datetime(&ndt).earliest())
+                .ok_or_else(|| "无法解析指定日期时刻（可能处于夏令时切换边界）。".to_string())?;
+            return check_bounds(target_dt.timestamp() as f64);
+        }
+    }
+
+    Err(
+        "时间格式无效：请输入 YYYY-MM-DD HH:MM、HH:MM（过时顺延次日），或相对时间如 +30m / +2h / 45分钟。"
+            .to_string(),
+    )
 }
 
 pub fn parse_rfc3339(text: &str) -> Option<f64> {

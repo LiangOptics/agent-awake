@@ -3,10 +3,14 @@
 //! 2. 清除日志二次确认弹窗（严格展示不删除项与「取消 / 确认清除」按钮）
 //! 3. 待恢复任务独立管理弹窗（支持多任务查看详情、定位目标会话、手动绑定当前会话确认、单条立即尝试恢复、单条取消）
 
-use crate::models::{format_local_time, PendingResume};
+use crate::models::{
+    format_local_hm_input, format_local_time, now, parse_user_schedule_time, ManualResumeDraft,
+    PendingResume, ResumeClientKind,
+};
 use crate::platform_win::{get_window_dpi, wide};
 use crate::uia::{
-    adapter_for, AppIdentityVerdict, SessionLockState, UiaBackend, WindowsUiaBackend,
+    adapter_for, is_synthetic_placeholder_title, AppIdentityVerdict, SessionLockState, UiaBackend,
+    WindowsUiaBackend,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, DEFAULT_CHARSET};
@@ -34,6 +38,23 @@ const ID_BTN_BIND: usize = 2104;
 const ID_BTN_RETRY_ONE: usize = 2105;
 const ID_BTN_CANCEL_ONE: usize = 2106;
 const ID_BTN_CLOSE_MGR: usize = 2107;
+const ID_RADIO_CODEX: usize = 2201;
+const ID_RADIO_AGY: usize = 2202;
+const ID_BTN_CAPTURE_CUR: usize = 2203;
+const ID_EDIT_SESSION_TITLE: usize = 2204;
+const ID_EDIT_PROJECT: usize = 2205;
+const ID_EDIT_START_TIME: usize = 2206;
+const ID_BTN_QUICK_15M: usize = 2207;
+const ID_BTN_QUICK_1H: usize = 2208;
+const ID_BTN_QUICK_3H: usize = 2209;
+const ID_STATIC_CREATE_MSG: usize = 2210;
+const ID_BTN_CREATE_OK: usize = 2211;
+const ID_BTN_CREATE_CANCEL: usize = 2212;
+const BS_AUTORADIOBUTTON_U32: u32 = 0x0009;
+const BM_GETCHECK_U32: u32 = 0x00F0;
+const BM_SETCHECK_U32: u32 = 0x00F1;
+const BST_CHECKED_L: isize = 1;
+const WS_GROUP_U32: u32 = 0x0002_0000;
 const LB_ADDSTRING: u32 = 0x0180;
 const LB_SETCURSEL: u32 = 0x0186;
 const LB_GETCURSEL: u32 = 0x0188;
@@ -1128,4 +1149,612 @@ unsafe fn confirm_bind_current_session(parent: HWND, rec: &PendingResume) -> boo
     let m = wide(&prompt);
     let c = wide("确认绑定当前会话");
     MessageBoxW(parent, m.as_ptr(), c.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES
+}
+
+struct CreateResumeDialogState {
+    radio_agy: HWND,
+    edit_title: HWND,
+    edit_project: HWND,
+    edit_time: HWND,
+    msg_hwnd: HWND,
+    captured_fingerprints: Vec<String>,
+    captured_window_title: Option<String>,
+    captured_app_path: Option<String>,
+    captured_for_client: Option<ResumeClientKind>,
+    result: Option<ManualResumeDraft>,
+    done: bool,
+}
+
+unsafe fn read_window_text(hwnd: HWND, max_chars: usize) -> String {
+    let mut buf = vec![0u16; max_chars.max(64)];
+    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if len > 0 {
+        String::from_utf16_lossy(&buf[..len as usize])
+    } else {
+        String::new()
+    }
+}
+
+unsafe fn selected_client(st: &CreateResumeDialogState) -> ResumeClientKind {
+    if SendMessageW(st.radio_agy, BM_GETCHECK_U32, 0, 0) == BST_CHECKED_L {
+        ResumeClientKind::AntigravityDesktop
+    } else {
+        ResumeClientKind::Codex
+    }
+}
+
+/// 弹出纯原生 Win32「新建自动唤醒与恢复任务」模态弹窗。
+/// 支持选择目标应用、一键读取当前打开会话、快捷时间按钮以及自定义启动时间。
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn show_create_resume_task_dialog(parent: HWND) -> Option<ManualResumeDraft> {
+    let hinstance = GetModuleHandleW(std::ptr::null());
+    let cls_name = wide("AgentAwakeCreateResumeDlgClass");
+    let wc = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(create_resume_dlg_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: std::ptr::null_mut(),
+        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+        hbrBackground: (15usize + 1) as _,
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: cls_name.as_ptr(),
+    };
+    RegisterClassW(&wc);
+
+    let dpi = if !parent.is_null() {
+        get_window_dpi(parent)
+    } else {
+        96
+    };
+    let s = |v: i32| ((v as f32) * (dpi as f32 / 96.0)).round() as i32;
+
+    let dlg_w = s(560);
+    let dlg_h = s(420);
+    let (x, y) = center_pos(parent, dlg_w, dlg_h);
+
+    let title = wide("新建自动唤醒与恢复任务");
+    let hwnd = CreateWindowExW(
+        0,
+        cls_name.as_ptr(),
+        title.as_ptr(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        x,
+        y,
+        dlg_w,
+        dlg_h,
+        parent,
+        std::ptr::null_mut(),
+        hinstance,
+        std::ptr::null(),
+    );
+    if hwnd.is_null() {
+        return None;
+    }
+
+    let font_name = wide("Microsoft YaHei UI");
+    let font = CreateFontW(
+        -s(13),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        0,
+        0,
+        0,
+        0,
+        font_name.as_ptr(),
+    );
+
+    let static_cls = wide("STATIC");
+    let edit_cls = wide("EDIT");
+    let btn_cls = wide("BUTTON");
+
+    let lbl_app = CreateWindowExW(
+        0,
+        static_cls.as_ptr(),
+        wide("目标应用：").as_ptr(),
+        WS_CHILD | WS_VISIBLE,
+        s(18),
+        s(18),
+        s(90),
+        s(22),
+        hwnd,
+        std::ptr::null_mut(),
+        hinstance,
+        std::ptr::null(),
+    );
+    let radio_codex = CreateWindowExW(
+        0,
+        btn_cls.as_ptr(),
+        wide("OpenAI Codex Desktop").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP_U32 | BS_AUTORADIOBUTTON_U32,
+        s(18),
+        s(42),
+        s(175),
+        s(24),
+        hwnd,
+        ID_RADIO_CODEX as _,
+        hinstance,
+        std::ptr::null(),
+    );
+    let radio_agy = CreateWindowExW(
+        0,
+        btn_cls.as_ptr(),
+        wide("Google Antigravity Desktop").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON_U32,
+        s(200),
+        s(42),
+        s(198),
+        s(24),
+        hwnd,
+        ID_RADIO_AGY as _,
+        hinstance,
+        std::ptr::null(),
+    );
+    SendMessageW(radio_codex, BM_SETCHECK_U32, BST_CHECKED_L as WPARAM, 0);
+
+    let btn_capture = CreateWindowExW(
+        0,
+        btn_cls.as_ptr(),
+        wide("读取当前打开会话").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        s(404),
+        s(38),
+        s(128),
+        s(30),
+        hwnd,
+        ID_BTN_CAPTURE_CUR as _,
+        hinstance,
+        std::ptr::null(),
+    );
+
+    let lbl_title = CreateWindowExW(
+        0,
+        static_cls.as_ptr(),
+        wide("目标会话标题（必填，用于精准匹配并防发错对话）：").as_ptr(),
+        WS_CHILD | WS_VISIBLE,
+        s(18),
+        s(82),
+        s(514),
+        s(20),
+        hwnd,
+        std::ptr::null_mut(),
+        hinstance,
+        std::ptr::null(),
+    );
+    let edit_title = CreateWindowExW(
+        0,
+        edit_cls.as_ptr(),
+        wide("").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        s(18),
+        s(106),
+        s(514),
+        s(28),
+        hwnd,
+        ID_EDIT_SESSION_TITLE as _,
+        hinstance,
+        std::ptr::null(),
+    );
+
+    let lbl_proj = CreateWindowExW(
+        0,
+        static_cls.as_ptr(),
+        wide("所属项目（可选，同名对话消歧用）：").as_ptr(),
+        WS_CHILD | WS_VISIBLE,
+        s(18),
+        s(146),
+        s(514),
+        s(20),
+        hwnd,
+        std::ptr::null_mut(),
+        hinstance,
+        std::ptr::null(),
+    );
+    let edit_project = CreateWindowExW(
+        0,
+        edit_cls.as_ptr(),
+        wide("").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        s(18),
+        s(170),
+        s(514),
+        s(28),
+        hwnd,
+        ID_EDIT_PROJECT as _,
+        hinstance,
+        std::ptr::null(),
+    );
+
+    let lbl_time = CreateWindowExW(
+        0,
+        static_cls.as_ptr(),
+        wide("启动时间（必填）：").as_ptr(),
+        WS_CHILD | WS_VISIBLE,
+        s(18),
+        s(210),
+        s(200),
+        s(20),
+        hwnd,
+        std::ptr::null_mut(),
+        hinstance,
+        std::ptr::null(),
+    );
+    let default_time = format_local_hm_input(now() + 1800.0);
+    let edit_time = CreateWindowExW(
+        0,
+        edit_cls.as_ptr(),
+        wide(&default_time).as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        s(18),
+        s(234),
+        s(248),
+        s(28),
+        hwnd,
+        ID_EDIT_START_TIME as _,
+        hinstance,
+        std::ptr::null(),
+    );
+    let btn_15m = CreateWindowExW(
+        0,
+        btn_cls.as_ptr(),
+        wide("+15分钟").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        s(276),
+        s(234),
+        s(80),
+        s(28),
+        hwnd,
+        ID_BTN_QUICK_15M as _,
+        hinstance,
+        std::ptr::null(),
+    );
+    let btn_1h = CreateWindowExW(
+        0,
+        btn_cls.as_ptr(),
+        wide("+1小时").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        s(364),
+        s(234),
+        s(80),
+        s(28),
+        hwnd,
+        ID_BTN_QUICK_1H as _,
+        hinstance,
+        std::ptr::null(),
+    );
+    let btn_3h = CreateWindowExW(
+        0,
+        btn_cls.as_ptr(),
+        wide("+3小时").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        s(452),
+        s(234),
+        s(80),
+        s(28),
+        hwnd,
+        ID_BTN_QUICK_3H as _,
+        hinstance,
+        std::ptr::null(),
+    );
+
+    let lbl_hint = CreateWindowExW(
+        0,
+        static_cls.as_ptr(),
+        wide(
+            "支持格式：YYYY-MM-DD HH:MM、HH:MM（今日已过则顺延次日）或 +30m / +2h / 45分钟。\r\n\
+             节能模式下将同步创建 Windows 定时唤醒计划任务（WakeToRun），精确按设定时间触发。",
+        )
+        .as_ptr(),
+        WS_CHILD | WS_VISIBLE,
+        s(18),
+        s(268),
+        s(514),
+        s(36),
+        hwnd,
+        std::ptr::null_mut(),
+        hinstance,
+        std::ptr::null(),
+    );
+
+    let lbl_msg = CreateWindowExW(
+        0,
+        static_cls.as_ptr(),
+        wide("").as_ptr(),
+        WS_CHILD | WS_VISIBLE,
+        s(18),
+        s(308),
+        s(514),
+        s(32),
+        hwnd,
+        ID_STATIC_CREATE_MSG as _,
+        hinstance,
+        std::ptr::null(),
+    );
+
+    let btn_cancel = CreateWindowExW(
+        0,
+        btn_cls.as_ptr(),
+        wide("取消").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        s(318),
+        s(346),
+        s(88),
+        s(32),
+        hwnd,
+        ID_BTN_CREATE_CANCEL as _,
+        hinstance,
+        std::ptr::null(),
+    );
+    let btn_ok = CreateWindowExW(
+        0,
+        btn_cls.as_ptr(),
+        wide("创建定时任务").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+        s(414),
+        s(346),
+        s(118),
+        s(32),
+        hwnd,
+        ID_BTN_CREATE_OK as _,
+        hinstance,
+        std::ptr::null(),
+    );
+
+    if !font.is_null() {
+        for ctrl in [
+            lbl_app,
+            radio_codex,
+            radio_agy,
+            btn_capture,
+            lbl_title,
+            edit_title,
+            lbl_proj,
+            edit_project,
+            lbl_time,
+            edit_time,
+            btn_15m,
+            btn_1h,
+            btn_3h,
+            lbl_hint,
+            lbl_msg,
+            btn_cancel,
+            btn_ok,
+        ] {
+            SendMessageW(ctrl, WM_SETFONT, font as WPARAM, 1);
+        }
+    }
+
+    let state = Box::into_raw(Box::new(CreateResumeDialogState {
+        radio_agy,
+        edit_title,
+        edit_project,
+        edit_time,
+        msg_hwnd: lbl_msg,
+        captured_fingerprints: Vec::new(),
+        captured_window_title: None,
+        captured_app_path: None,
+        captured_for_client: None,
+        result: None,
+        done: false,
+    }));
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+
+    if !parent.is_null() {
+        EnableWindow(parent, 0);
+    }
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    SetFocus(edit_title);
+
+    let mut msg: MSG = std::mem::zeroed();
+    while !(*state).done && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+        if msg.message == WM_KEYDOWN {
+            if msg.wParam == VK_RETURN_W {
+                SendMessageW(hwnd, WM_COMMAND, ID_BTN_CREATE_OK, 0);
+                continue;
+            }
+            if msg.wParam == VK_ESCAPE_W {
+                SendMessageW(hwnd, WM_COMMAND, ID_BTN_CREATE_CANCEL, 0);
+                continue;
+            }
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    let result = (*state).result.take();
+    if !parent.is_null() {
+        EnableWindow(parent, 1);
+        SetForegroundWindow(parent);
+    }
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    DestroyWindow(hwnd);
+    if !font.is_null() {
+        DeleteObject(font as _);
+    }
+    let _ = Box::from_raw(state);
+    result
+}
+
+unsafe extern "system" fn create_resume_dlg_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CreateResumeDialogState;
+    if !ptr.is_null() {
+        let st = &mut *ptr;
+        match msg {
+            WM_CLOSE => {
+                st.result = None;
+                st.done = true;
+                return 0;
+            }
+            WM_COMMAND => {
+                let cmd = wparam & 0xFFFF;
+                match cmd {
+                    ID_BTN_QUICK_15M => {
+                        let w = wide(&format_local_hm_input(now() + 900.0));
+                        SetWindowTextW(st.edit_time, w.as_ptr());
+                        SetWindowTextW(st.msg_hwnd, wide("已设为 15 分钟后启动。").as_ptr());
+                        return 0;
+                    }
+                    ID_BTN_QUICK_1H => {
+                        let w = wide(&format_local_hm_input(now() + 3600.0));
+                        SetWindowTextW(st.edit_time, w.as_ptr());
+                        SetWindowTextW(st.msg_hwnd, wide("已设为 1 小时后启动。").as_ptr());
+                        return 0;
+                    }
+                    ID_BTN_QUICK_3H => {
+                        let w = wide(&format_local_hm_input(now() + 10_800.0));
+                        SetWindowTextW(st.edit_time, w.as_ptr());
+                        SetWindowTextW(st.msg_hwnd, wide("已设为 3 小时后启动。").as_ptr());
+                        return 0;
+                    }
+                    ID_BTN_CAPTURE_CUR => {
+                        let client = selected_client(st);
+                        let backend = WindowsUiaBackend;
+                        if let SessionLockState::Locked { reason }
+                        | SessionLockState::Unknown { reason } = backend.check_session_unlocked()
+                        {
+                            let w = wide(&format!("桌面未解锁，无法读取会话：{reason}"));
+                            SetWindowTextW(st.msg_hwnd, w.as_ptr());
+                            return 0;
+                        }
+                        let adapter = adapter_for(client);
+                        let wins = match backend.inspect_app_windows(client) {
+                            Ok(w) => w,
+                            Err(err) => {
+                                let w = wide(&format!("读取窗口失败：{err}"));
+                                SetWindowTextW(st.msg_hwnd, w.as_ptr());
+                                return 0;
+                            }
+                        };
+                        let Some(win) = wins.iter().find(|w| {
+                            matches!(
+                                adapter.identify_application(w),
+                                AppIdentityVerdict::Confirmed { .. }
+                            ) && w.accessibility_tree_exposed
+                        }) else {
+                            let w = wide(&format!(
+                                "未检测到已打开且可读的 {} 窗口，请先打开对应对话或手动填写标题。",
+                                adapter.app_name()
+                            ));
+                            SetWindowTextW(st.msg_hwnd, w.as_ptr());
+                            return 0;
+                        };
+                        let cap = adapter.capture_active_session(win);
+                        if let Some(cur_title) = cap
+                            .current_session_title
+                            .as_deref()
+                            .filter(|t| !t.trim().is_empty() && !is_synthetic_placeholder_title(t))
+                        {
+                            SetWindowTextW(st.edit_title, wide(cur_title).as_ptr());
+                            if let Some(ref proj) = cap.project_hint {
+                                SetWindowTextW(st.edit_project, wide(proj).as_ptr());
+                            }
+                            st.captured_fingerprints = cap.message_fingerprints;
+                            st.captured_window_title = Some(cap.window_title);
+                            st.captured_app_path = Some(cap.executable_path);
+                            st.captured_for_client = Some(client);
+                            let tip = format!(
+                                "已成功读取当前 {} 会话（{}）。请核对时间后点击「创建定时任务」。",
+                                adapter.app_name(),
+                                cap.project_hint.as_deref().unwrap_or("未识别项目")
+                            );
+                            SetWindowTextW(st.msg_hwnd, wide(&tip).as_ptr());
+                        } else {
+                            SetWindowTextW(
+                                st.msg_hwnd,
+                                wide("未能识别到当前对话标题，请确保已打开具体对话或手动输入。")
+                                    .as_ptr(),
+                            );
+                        }
+                        return 0;
+                    }
+                    ID_BTN_CREATE_OK => {
+                        let client = selected_client(st);
+                        let title_raw = read_window_text(st.edit_title, 512);
+                        let title = title_raw.trim();
+                        if title.is_empty() {
+                            SetWindowTextW(
+                                st.msg_hwnd,
+                                wide("错误：请填写目标会话标题（或点击「读取当前打开会话」）。")
+                                    .as_ptr(),
+                            );
+                            SetFocus(st.edit_title);
+                            return 0;
+                        }
+                        if is_synthetic_placeholder_title(title) {
+                            SetWindowTextW(
+                                st.msg_hwnd,
+                                wide("错误：请填写具体的对话标题，不能使用 ChatGPT / Codex 等通用名。")
+                                    .as_ptr(),
+                            );
+                            SetFocus(st.edit_title);
+                            return 0;
+                        }
+
+                        let time_raw = read_window_text(st.edit_time, 128);
+                        let scheduled_at = match parse_user_schedule_time(&time_raw, now()) {
+                            Ok(ts) => ts,
+                            Err(err) => {
+                                SetWindowTextW(st.msg_hwnd, wide(&format!("错误：{err}")).as_ptr());
+                                SetFocus(st.edit_time);
+                                return 0;
+                            }
+                        };
+
+                        let proj_raw = read_window_text(st.edit_project, 256);
+                        let project_name =
+                            (!proj_raw.trim().is_empty()).then(|| proj_raw.trim().to_string());
+                        let use_captured = st.captured_for_client == Some(client);
+
+                        st.result = Some(ManualResumeDraft {
+                            client,
+                            scheduled_at,
+                            session_title: title.to_string(),
+                            project_name,
+                            cwd: None,
+                            session_id: None,
+                            message_fingerprints: if use_captured {
+                                st.captured_fingerprints.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            window_title: if use_captured {
+                                st.captured_window_title.clone()
+                            } else {
+                                None
+                            },
+                            app_path: if use_captured {
+                                st.captured_app_path.clone()
+                            } else {
+                                None
+                            },
+                            manual_binding_confirmed: true,
+                        });
+                        st.done = true;
+                        return 0;
+                    }
+                    ID_BTN_CREATE_CANCEL => {
+                        st.result = None;
+                        st.done = true;
+                        return 0;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }

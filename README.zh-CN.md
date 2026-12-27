@@ -95,12 +95,12 @@ Google Antigravity（Hooks + 状态库 + MCP）──┘     (30s 结束复核 /
 
 ## 下载与安装
 
-### 方式 A：Windows x64 便携版（v0.2.3 推荐）
+### 方式 A：Windows x64 便携版（v0.2.4 推荐）
 
-1. 前往 [GitHub Releases](../../releases) 下载 `Agent-Awake-v0.2.3-windows-x64-portable.zip` 与 `SHA256SUMS.txt`。
+1. 前往 [GitHub Releases](../../releases) 下载 `Agent-Awake-v0.2.4-windows-x64-portable.zip` 与 `SHA256SUMS.txt`。
 2. 在 PowerShell 校验 SHA-256：
    ```powershell
-   Get-FileHash .\Agent-Awake-v0.2.3-windows-x64-portable.zip -Algorithm SHA256
+   Get-FileHash .\Agent-Awake-v0.2.4-windows-x64-portable.zip -Algorithm SHA256
    ```
 3. 解压后直接双击运行 `agent-awake-app.exe` 即可。
 
